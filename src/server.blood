@@ -229,7 +229,7 @@ pub fn handle_rest(req: http.Request, caller: Caller, rules: [Rule]) -> http.Res
             if returning {
                 return rows_response(req, 201, rows, .None)
             }
-            http.Response.status(201)
+            http.Response.bytes(201, std.bytes.of_str(""))
         }
         .Patch => {
             let body: str = std.bytes.to_str(req.body_bytes()) catch {
