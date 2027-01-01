@@ -9,7 +9,7 @@ Keep `supabase-js`. Change 1 line. Written in [Blood](https://blood-lang.org).
 </div>
 
 > [!WARNING]
-> **Early work in progress.** REST, email login and row level security work today and are tested with the real `supabase-js` on every push. Realtime and storage are not built yet. Blood itself is pre alpha and its crypto is not audited. Do not use this for real user data.
+> **Early work in progress.** REST, email login, row level security and realtime work today and are tested with the real `supabase-js` on every push. Storage is not built yet. Blood itself is pre alpha and its crypto is not audited. Do not use this for real user data.
 
 ## The idea
 
@@ -56,13 +56,29 @@ insert = "auth.role() = 'authenticated'"
 - The `service_role` key skips every rule. Keep it on your server.
 - Columns left out of an insert count as NULL when the rule is checked, so send the owner column yourself (for example `user_id`).
 
+## Realtime
+
+Subscribe the normal supabase-js way. Open the page in two tabs and a change in one shows up in the other:
+
+```js
+supabase
+  .channel("todos")
+  .on("postgres_changes", { event: "*", schema: "public", table: "todos" }, (p) => console.log(p))
+  .subscribe();
+```
+
+- Every table in `schema.sql` sends insert, update and delete events. SQLite triggers record each change, and the server sends it within a few milliseconds.
+- Each subscriber only gets rows their `select` rule lets them see, the same rule REST uses.
+- `filter: "column=eq.value"` works, and so do `neq`, `gt`, `gte`, `lt` and `lte`.
+- Like Supabase's default, `old` on an update or delete holds only the `id`.
+
 ## What is being built
 
 - [x] REST, PostgREST style: `select`, `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`, `ilike`, `in`, `is`, `not`, `order`, `limit`, `offset`, `range`, `single`, `maybeSingle`, `count: 'exact'`, insert one or many, update, delete, upsert
 - [x] Auth, GoTrue style: sign up, password login, refresh token, get user, log out, with JWTs shaped like Supabase's and Argon2id password hashes
 - [x] `anon` and `service_role` keys
 - [x] Row level security from `policies.toml`, using `auth.uid()` and `auth.role()`
-- [ ] Realtime: `postgres_changes` over WebSocket
+- [x] Realtime: `postgres_changes` over WebSocket, on the same port, with row level security and `eq` style filters
 - [ ] Storage: upload, download, list and delete files in buckets
 - [ ] A small dashboard to browse tables and users
 
@@ -74,7 +90,7 @@ Postgres wire protocol, SQL functions and RPC, edge functions, sending email, OA
 
 ## Size
 
-The Linux x86-64 binary built by CI is about 5.5 MB, and that is the whole server: HTTP, SQLite, JWTs, password hashing and row level security, with nothing else to install.
+The Linux x86-64 binary built by CI is about 5.5 MB, and that is the whole server: HTTP, WebSocket realtime, SQLite, JWTs, password hashing and row level security, with nothing else to install.
 
 ## Benchmarks
 
