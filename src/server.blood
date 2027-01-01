@@ -1,0 +1,329 @@
+/// The HTTP server: routes for /rest/v1 and /auth/v1, CORS, and API key checks.
+namespace supablood
+
+@derive(sql.Row)
+pub struct JRow {
+    pub j: str
+}
+
+@derive(sql.Row)
+pub struct NameRow {
+    pub name: str
+}
+
+pub fn routes() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/"),
+        http.get_route("/rest/v1/"),
+        http.get_route("/rest/v1/{table}"),
+        http.post_route("/rest/v1/{table}"),
+        http.patch_route("/rest/v1/{table}"),
+        http.delete_route("/rest/v1/{table}"),
+        http.post_route("/auth/v1/signup"),
+        http.post_route("/auth/v1/token"),
+        http.get_route("/auth/v1/user"),
+        http.post_route("/auth/v1/logout"),
+        http.get_route("/auth/v1/settings"),
+        http.route(.Options, "/rest/v1/{table}"),
+        http.route(.Options, "/auth/v1/signup"),
+        http.route(.Options, "/auth/v1/token"),
+        http.route(.Options, "/auth/v1/user"),
+        http.route(.Options, "/auth/v1/logout"),
+    ]
+}
+
+pub fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.bytes(status, std.bytes.of_str(body)).with_content_type("application/json; charset=utf-8")
+}
+
+pub fn add_cors(move r: http.Response) -> http.Response {
+    r.with_header("Access-Control-Allow-Origin", "*")
+        .with_header("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, DELETE, OPTIONS")
+        .with_header("Access-Control-Allow-Headers", "authorization, apikey, content-type, prefer, accept, accept-profile, content-profile, range, x-client-info, x-supabase-api-version")
+        .with_header("Access-Control-Expose-Headers", "Content-Range, Content-Location")
+}
+
+/// A PostgREST style error body.
+pub fn rest_error(status: u16, code: str, message: str) -> http.Response {
+    let body: str = "{\"code\":${std.json.encode(code)},\"details\":null,\"hint\":null,\"message\":${std.json.encode(message)}}"
+    json_response(status, body)
+}
+
+pub fn auth_error(f: AuthFail) -> http.Response {
+    json_response(f.status, std.json.encode(AuthError { code: f.status, error_code: f.code.clone(), msg: f.msg.clone() }))
+}
+
+/// Works out the caller from the `apikey` and `Authorization` headers.
+pub fn caller_of(keys: Keys, req: http.Request) -> Option<Caller> needs { crypto.Crypto, std.sys.Clock } {
+    let now: i64 = now_s()
+    let .Some(apikey) = req.header("apikey") else {
+        return .None
+    }
+    let api_claims: TokenClaims = verify_token(keys.secret, apikey, now) catch {
+        _ => return .None,
+    }
+    let token: str = req.bearer() ?? apikey.clone()
+    let claims: TokenClaims = verify_token(keys.secret, token, now) catch {
+        _ => return .None,
+    }
+    let _ = api_claims
+    .Some(Caller { role: claims.role.clone(), uid: claims.sub.clone() })
+}
+
+pub fn table_columns(table: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<NameRow> = sql.query_as<NameRow>("PRAGMA table_info(${qi(table)})", [])?
+    let out: Vec<str> = []
+    for r in move rows {
+        out.push(r.name)
+    }
+    out
+}
+
+/// Body keys that are columns of the table, in column order.
+pub fn body_keys(rows_json: str, cols: [str]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<NameRow> = sql.query_as<NameRow>("SELECT DISTINCT j2.key AS name FROM json_each(?) AS j1, json_each(j1.value) AS j2", [sql.text(rows_json)])?
+    let present: Set<str> = Set.new()
+    for r in move rows {
+        present.insert(r.name)
+    }
+    let out: Vec<str> = []
+    for c in cols {
+        if present.contains(c) {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+pub fn run_rows(b: Built) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<JRow> = sql.query_as<JRow>(b.text, b.params)?
+    let out: Vec<str> = []
+    for r in move rows {
+        out.push(r.j)
+    }
+    out
+}
+
+pub fn run_returning(b: Built) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<JRow> = sql.returning_all<JRow>(b.text, b.params)?
+    let out: Vec<str> = []
+    for r in move rows {
+        out.push(r.j)
+    }
+    out
+}
+
+pub fn json_array(rows: [str]) -> str {
+    let s: str = "["
+    for i in 0..rows.len() {
+        if i > 0 {
+            s.push(",")
+        }
+        s.push(rows[i])
+    }
+    s.push("]")
+    s
+}
+
+pub fn wants_single(req: http.Request) -> bool {
+    let accept: str = req.header("accept") ?? ""
+    accept.contains("vnd.pgrst.object")
+}
+
+pub fn prefer_has(req: http.Request, word: str) -> bool {
+    let p: str = req.header("prefer") ?? ""
+    p.contains(word)
+}
+
+/// Sends rows the way PostgREST does: an array, or one object for `.single()`.
+pub fn rows_response(req: http.Request, status: u16, rows: [str], total: Option<i64>) -> http.Response {
+    if wants_single(req) {
+        if rows.len() != 1 {
+            return rest_error(406, "PGRST116", "JSON object requested, multiple (or no) rows returned")
+        }
+        return json_response(status, rows[0].clone())
+    }
+    let r: http.Response = json_response(status, json_array(rows))
+    if total is .Some(t) {
+        let range: str = if rows.len() == 0 { "*/$t" } else { "0-${rows.len() - 1}/$t" }
+        return r.with_header("Content-Range", range)
+    }
+    r
+}
+
+pub fn handle_rest(req: http.Request, caller: Caller) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(table) = req.param(0) else {
+        return rest_error(404, "PGRST205", "table not given")
+    }
+    if !is_ident(table) || table.starts_with("_") {
+        return rest_error(404, "PGRST205", "Could not find the table '$table'")
+    }
+    let cols: Vec<str> = table_columns(table)?
+    if cols.len() == 0 {
+        return rest_error(404, "PGRST205", "Could not find the table '$table'")
+    }
+    let _ = caller
+    let q: str = std.bytes.to_str(req.query()) ?? ""
+    let pairs: Vec<(str, str)> = http.Form.parse(q)
+    let plan: Plan = parse_plan(pairs) catch {
+        e => return rest_error(400, "PGRST100", e.message),
+    }
+    for f in plan.filters {
+        if !cols.contains(f.col) {
+            return rest_error(400, "42703", "column ${f.col} does not exist")
+        }
+    }
+    let ret_cols: Vec<str> = if plan.select.len() == 0 { cols.clone() } else { plan.select.clone() }
+    for c in ret_cols {
+        if !cols.contains(c) {
+            return rest_error(400, "42703", "column $c does not exist")
+        }
+    }
+    let returning: bool = prefer_has(req, "return=representation")
+    let count: bool = prefer_has(req, "count=exact") || prefer_has(req, "count=planned") || prefer_has(req, "count=estimated")
+    match req.method() {
+        .Get | .Head => {
+            let rows: Vec<str> = run_rows(build_select(table, ret_cols, plan))?
+            let total: Option<i64> = if count { .Some(sql.scalar<i64>(build_count(table, plan).text, build_count(table, plan).params)?) } else { .None }
+            let r: http.Response = rows_response(req, 200, rows, total)
+            if req.method() is .Head {
+                let empty: Vec<str> = []
+                return rows_response(req, 200, empty, total)
+            }
+            r
+        }
+        .Post => {
+            let body: str = std.bytes.to_str(req.body_bytes()) catch {
+                _ => return rest_error(400, "PGRST102", "body is not valid UTF-8"),
+            }
+            let t: str = body.trim()
+            let rows_json: str = if t.starts_with("[") { t } else { "[$t]" }
+            let keys: Vec<str> = body_keys(rows_json, cols)?
+            if keys.len() == 0 {
+                return rest_error(400, "PGRST204", "no known columns in the body")
+            }
+            let merge: bool = prefer_has(req, "merge-duplicates")
+            let ignore: bool = prefer_has(req, "ignore-duplicates")
+            let b: Built = build_insert(table, keys, ret_cols, rows_json, true, plan.on_conflict, merge, ignore)
+            let rows: Vec<str> = run_returning(b)?
+            if returning {
+                return rows_response(req, 201, rows, .None)
+            }
+            http.Response.status(201)
+        }
+        .Patch => {
+            let body: str = std.bytes.to_str(req.body_bytes()) catch {
+                _ => return rest_error(400, "PGRST102", "body is not valid UTF-8"),
+            }
+            let t: str = body.trim()
+            let keys: Vec<str> = body_keys("[$t]", cols)?
+            if keys.len() == 0 {
+                return rest_error(400, "PGRST204", "no known columns in the body")
+            }
+            let rows: Vec<str> = run_returning(build_update(table, keys, ret_cols, t, plan, true))?
+            if returning {
+                return rows_response(req, 200, rows, .None)
+            }
+            http.Response.no_content()
+        }
+        .Delete => {
+            let rows: Vec<str> = run_returning(build_delete(table, ret_cols, plan, true))?
+            if returning {
+                return rows_response(req, 200, rows, .None)
+            }
+            http.Response.no_content()
+        }
+        _ => rest_error(405, "PGRST117", "method not allowed"),
+    }
+}
+
+pub fn handle_auth(keys: Keys, req: http.Request, caller: Caller, route: u32) -> http.Response
+    needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
+    fails { sql.Error, jwt.Error, std.os.Errno, crypto.Error }
+{
+    match route {
+        6 => {
+            let body: PasswordBody = std.json.decode_bytes<PasswordBody>(req.body_bytes()) catch {
+                _ => return auth_error(AuthFail { status: 400, code: "bad_json", msg: "Could not read the request body" }),
+            }
+            match signup(keys, body)? {
+                .Ok(s) => json_response(200, std.json.encode(s)),
+                .Err(f) => auth_error(f),
+            }
+        }
+        7 => {
+            let q: str = std.bytes.to_str(req.query()) ?? ""
+            let grant: str = http.Form.get_cloned(http.Form.parse(q), "grant_type") ?? ""
+            if grant == "password" {
+                let body: PasswordBody = std.json.decode_bytes<PasswordBody>(req.body_bytes()) catch {
+                    _ => return auth_error(AuthFail { status: 400, code: "bad_json", msg: "Could not read the request body" }),
+                }
+                return match password_login(keys, body)? {
+                    .Ok(s) => json_response(200, std.json.encode(s)),
+                    .Err(f) => auth_error(f),
+                }
+            }
+            if grant == "refresh_token" {
+                let body: RefreshBody = std.json.decode_bytes<RefreshBody>(req.body_bytes()) catch {
+                    _ => return auth_error(AuthFail { status: 400, code: "bad_json", msg: "Could not read the request body" }),
+                }
+                return match refresh_login(keys, body)? {
+                    .Ok(s) => json_response(200, std.json.encode(s)),
+                    .Err(f) => auth_error(f),
+                }
+            }
+            auth_error(AuthFail { status: 400, code: "unsupported_grant_type", msg: "grant_type must be password or refresh_token" })
+        }
+        8 => {
+            if caller.uid.len() == 0 {
+                return auth_error(AuthFail { status: 401, code: "no_authorization", msg: "This endpoint requires a Bearer token" })
+            }
+            match get_user(caller.uid)? {
+                .Some(u) => json_response(200, std.json.encode(u)),
+                .None => auth_error(AuthFail { status: 404, code: "user_not_found", msg: "User not found" }),
+            }
+        }
+        9 => {
+            if caller.uid.len() > 0 {
+                logout(caller.uid)?
+            }
+            http.Response.no_content()
+        }
+        _ => json_response(200, "{\"external\":{\"email\":true},\"disable_signup\":false,\"mailer_autoconfirm\":true}"),
+    }
+}
+
+pub layer Service(move keys: Keys): http.App needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rts: Vec<http.Endpoint> = routes()
+        for i in 0..rts.len() {
+            b.add_endpoint(rts[i], i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.method() is .Options {
+            return add_cors(http.Response.no_content())
+        }
+        if http.unmatched_response(req) is .Some(res) {
+            return add_cors(res)
+        }
+        let route: u32 = req.route_id()
+        if route <= 1 {
+            return add_cors(json_response(200, "{\"name\":\"supablood\",\"status\":\"ok\"}"))
+        }
+        let .Some(caller) = caller_of(keys, req) else {
+            return add_cors(json_response(401, "{\"message\":\"Invalid API key\",\"hint\":\"Double check your apikey header\"}"))
+        }
+        let ans: http.Response = try {
+            if route <= 5 {
+                handle_rest(req, caller)?
+            } else {
+                handle_auth(keys, req, caller, route)?
+            }
+        } catch {
+            err => rest_error(500, "XX000", std.text.show(err)),
+        }
+        add_cors(ans)
+    }
+}

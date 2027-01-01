@@ -26,8 +26,11 @@ jobs:
         run: sh .ci-probe 2>&1 | tee probe.log
         continue-on-error: true
 
+      - name: Lock packages
+        run: blood pkg lock 2>&1 | tail -20
+
       - name: Check
-        run: blood check 2>&1 | tee check.log
+        run: blood check --all-errors 2>&1 | tee check.log; test "${PIPESTATUS[0]}" = 0
 
       - name: Unit tests
         run: blood test 2>&1 | tee test.log

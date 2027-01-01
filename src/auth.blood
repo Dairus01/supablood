@@ -1,0 +1,310 @@
+/// Keys, JWTs and the GoTrue style login API.
+namespace supablood
+
+pub const ACCESS_TTL: i64 = 3600
+
+pub struct Keys {
+    pub secret: str
+    pub anon: str
+    pub service: str
+}
+
+@derive(std.Json)
+pub struct TokenClaims {
+    pub aud: str = "authenticated"
+    pub exp: i64
+    pub iat: i64 = 0
+    pub iss: str = "supablood"
+    pub sub: str = ""
+    pub email: str = ""
+    pub role: str
+    pub session_id: str = ""
+}
+
+/// Who is calling: the role from the JWT, and the user id for logged in users.
+pub struct Caller {
+    pub role: str
+    pub uid: str
+}
+
+@derive(sql.Row)
+pub struct MetaRow {
+    pub value: str
+}
+
+@derive(sql.Row)
+pub struct UserRow {
+    pub id: str
+    pub email: str
+    pub password_hash: str
+    pub salt: str
+    pub created_at: str
+    pub updated_at: str
+}
+
+@derive(sql.Row)
+pub struct RefreshRow {
+    pub user_id: str
+    pub revoked: i64
+}
+
+@derive(std.Json)
+pub struct AppMeta {
+    pub provider: str = "email"
+    pub providers: Vec<str> = ["email"]
+}
+
+@derive(std.Json)
+pub struct EmptyObject {}
+
+@derive(std.Json)
+pub struct UserJson {
+    pub id: str
+    pub aud: str = "authenticated"
+    pub role: str = "authenticated"
+    pub email: str
+    pub email_confirmed_at: str
+    pub confirmed_at: str
+    pub last_sign_in_at: str
+    pub created_at: str
+    pub updated_at: str
+    pub app_metadata: AppMeta = AppMeta {}
+    pub user_metadata: EmptyObject = EmptyObject {}
+    pub identities: Vec<EmptyObject> = []
+}
+
+@derive(std.Json)
+pub struct SessionJson {
+    pub access_token: str
+    pub token_type: str = "bearer"
+    pub expires_in: i64
+    pub expires_at: i64
+    pub refresh_token: str
+    pub user: UserJson
+}
+
+@derive(std.Json)
+pub struct PasswordBody {
+    pub email: str = ""
+    pub password: str = ""
+}
+
+@derive(std.Json)
+pub struct RefreshBody {
+    pub refresh_token: str = ""
+}
+
+@derive(std.Json)
+pub struct AuthError {
+    pub code: u16
+    pub error_code: str
+    pub msg: str
+}
+
+pub struct AuthFail {
+    pub status: u16
+    pub code: str
+    pub msg: str
+}
+
+pub const AUTH_SCHEMA: str = "CREATE TABLE IF NOT EXISTS _supablood_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS _auth_users(id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, salt TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS _auth_refresh(token TEXT PRIMARY KEY, user_id TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)"
+
+pub fn now_s() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000
+}
+
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let b: Vec<u8> = std.sys.Random.bytes(n)?
+    std.enc.hex_str(b)
+}
+
+priv fn meta_get(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(r) = sql.query_opt<MetaRow>("SELECT value FROM _supablood_meta WHERE key = ?", [sql.text(key)])? else {
+        return .None
+    }
+    .Some(r.value)
+}
+
+priv fn meta_set(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO _supablood_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [sql.text(key), sql.text(value)])?
+}
+
+pub fn sign_token(secret: str, claims: TokenClaims) -> str needs { crypto.Crypto } fails { jwt.Error } {
+    let key: jwt.SigningKey = jwt.SigningKey.hs256(std.bytes.of_str(secret))?
+    jwt.sign_typed(jwt.Header.with_typ(.HS256, "JWT"), claims, key)?
+}
+
+pub fn verify_token(secret: str, token: str, now: i64) -> TokenClaims needs { crypto.Crypto } fails { jwt.Error } {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(secret))?
+    let policy: jwt.Validation = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.only(.HS256),
+        now,
+        audience: .Any,
+    }
+    let t: jwt.TypedToken<TokenClaims> = jwt.verify_typed<TokenClaims>(token, key, policy)?
+    t.payload
+}
+
+/// Loads the JWT secret and API keys from the database, making them on first start.
+/// `SUPABLOOD_JWT_SECRET` overrides the stored secret.
+pub fn load_keys() -> Keys
+    needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock, std.sys.Env }
+    fails { sql.Error, jwt.Error, std.os.Errno }
+{
+    let secret: str = match std.sys.Env.var("SUPABLOOD_JWT_SECRET") {
+        .Some(s) => s,
+        .None => {
+            match meta_get("jwt_secret")? {
+                .Some(s) => s,
+                .None => {
+                    let s: str = random_hex(32)?
+                    meta_set("jwt_secret", s)?
+                    s
+                }
+            }
+        }
+    }
+    let now: i64 = now_s()
+    let ten_years: i64 = 10 * 365 * 24 * 3600
+    let anon: str = match meta_get("anon_key")? {
+        .Some(k) => k,
+        .None => {
+            let k: str = sign_token(secret, TokenClaims { role: "anon", iat: now, exp: now + ten_years })?
+            meta_set("anon_key", k)?
+            k
+        }
+    }
+    let service: str = match meta_get("service_role_key")? {
+        .Some(k) => k,
+        .None => {
+            let k: str = sign_token(secret, TokenClaims { role: "service_role", iat: now, exp: now + ten_years })?
+            meta_set("service_role_key", k)?
+            k
+        }
+    }
+    Keys { secret, anon, service }
+}
+
+pub fn hash_password(password: str, salt: str) -> str needs { crypto.Crypto } fails { crypto.Error } {
+    let params: crypto.argon2.Params = crypto.argon2.Params { mem_kib: 19_456, iterations: 2, parallelism: 1 }
+    let out: Vec<u8> = crypto.argon2.hash(std.bytes.of_str(password), std.bytes.of_str(salt), params, 32)?
+    std.enc.hex_str(out)
+}
+
+pub fn user_json(u: UserRow) -> UserJson {
+    UserJson {
+        id: u.id.clone(),
+        email: u.email.clone(),
+        email_confirmed_at: u.created_at.clone(),
+        confirmed_at: u.created_at.clone(),
+        last_sign_in_at: u.updated_at.clone(),
+        created_at: u.created_at.clone(),
+        updated_at: u.updated_at.clone(),
+    }
+}
+
+priv fn find_user_by_email(email: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<UserRow>("SELECT id, email, password_hash, salt, created_at, updated_at FROM _auth_users WHERE email = ?", [sql.text(email)])?
+}
+
+priv fn find_user_by_id(id: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<UserRow>("SELECT id, email, password_hash, salt, created_at, updated_at FROM _auth_users WHERE id = ?", [sql.text(id)])?
+}
+
+/// Makes a new access token and refresh token for `u`.
+pub fn new_session(keys: Keys, u: UserRow) -> SessionJson
+    needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
+    fails { sql.Error, jwt.Error, std.os.Errno }
+{
+    let now: i64 = now_s()
+    let session_id: str = std.Uuid.v4()?.text()
+    let access: str = sign_token(keys.secret, TokenClaims {
+        sub: u.id.clone(),
+        email: u.email.clone(),
+        role: "authenticated",
+        iat: now,
+        exp: now + ACCESS_TTL,
+        session_id,
+    })?
+    let refresh: str = random_hex(24)?
+    let _ = sql.exec("INSERT INTO _auth_refresh(token, user_id, created_at) VALUES(?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))", [sql.text(refresh), sql.text(u.id)])?
+    SessionJson {
+        access_token: access,
+        expires_in: ACCESS_TTL,
+        expires_at: now + ACCESS_TTL,
+        refresh_token: refresh,
+        user: user_json(u),
+    }
+}
+
+priv fn fail_auth(status: u16, code: str, msg: str) -> AuthFail {
+    AuthFail { status, code: code.clone(), msg: msg.clone() }
+}
+
+pub fn signup(keys: Keys, body: PasswordBody) -> Result<SessionJson, AuthFail>
+    needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
+    fails { sql.Error, jwt.Error, std.os.Errno, crypto.Error }
+{
+    let email: str = std.text.ascii_lower_str(body.email.trim())
+    if email.len() < 3 || !email.contains("@") {
+        return .Err(fail_auth(400, "validation_failed", "Unable to validate email address: invalid format"))
+    }
+    if body.password.len() < 6 {
+        return .Err(fail_auth(422, "weak_password", "Password should be at least 6 characters."))
+    }
+    if find_user_by_email(email)? is .Some(_) {
+        return .Err(fail_auth(422, "user_already_exists", "User already registered"))
+    }
+    let id: str = std.Uuid.v4()?.text()
+    let salt: str = random_hex(16)?
+    let hash: str = hash_password(body.password, salt)?
+    let _ = sql.exec("INSERT INTO _auth_users(id, email, password_hash, salt, created_at, updated_at) VALUES(?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))", [sql.text(id), sql.text(email), sql.text(hash), sql.text(salt)])?
+    let .Some(u) = find_user_by_id(id)? else {
+        return .Err(fail_auth(500, "unexpected_failure", "user was not saved"))
+    }
+    .Ok(new_session(keys, u)?)
+}
+
+pub fn password_login(keys: Keys, body: PasswordBody) -> Result<SessionJson, AuthFail>
+    needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
+    fails { sql.Error, jwt.Error, std.os.Errno, crypto.Error }
+{
+    let email: str = std.text.ascii_lower_str(body.email.trim())
+    let .Some(u) = find_user_by_email(email)? else {
+        return .Err(fail_auth(400, "invalid_credentials", "Invalid login credentials"))
+    }
+    let hash: str = hash_password(body.password, u.salt)?
+    if hash != u.password_hash {
+        return .Err(fail_auth(400, "invalid_credentials", "Invalid login credentials"))
+    }
+    let _ = sql.exec("UPDATE _auth_users SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?", [sql.text(u.id)])?
+    .Ok(new_session(keys, u)?)
+}
+
+pub fn refresh_login(keys: Keys, body: RefreshBody) -> Result<SessionJson, AuthFail>
+    needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
+    fails { sql.Error, jwt.Error, std.os.Errno }
+{
+    let .Some(r) = sql.query_opt<RefreshRow>("SELECT user_id, revoked FROM _auth_refresh WHERE token = ?", [sql.text(body.refresh_token)])? else {
+        return .Err(fail_auth(400, "refresh_token_not_found", "Invalid Refresh Token: Refresh Token Not Found"))
+    }
+    if r.revoked != 0 {
+        return .Err(fail_auth(400, "refresh_token_already_used", "Invalid Refresh Token: Already Used"))
+    }
+    let _ = sql.exec("UPDATE _auth_refresh SET revoked = 1 WHERE token = ?", [sql.text(body.refresh_token)])?
+    let .Some(u) = find_user_by_id(r.user_id)? else {
+        return .Err(fail_auth(400, "user_not_found", "User not found"))
+    }
+    .Ok(new_session(keys, u)?)
+}
+
+pub fn get_user(uid: str) -> Option<UserJson> needs { sql.Db } fails { sql.Error } {
+    let .Some(u) = find_user_by_id(uid)? else {
+        return .None
+    }
+    .Some(user_json(u))
+}
+
+pub fn logout(uid: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE _auth_refresh SET revoked = 1 WHERE user_id = ?", [sql.text(uid)])?
+}

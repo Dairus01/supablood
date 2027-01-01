@@ -1,0 +1,51 @@
+namespace supablood
+
+test "plain identifiers pass and odd ones fail" {
+    assert is_ident("user_id")
+    assert is_ident("_x1")
+    assert !is_ident("1abc")
+    assert !is_ident("a b")
+    assert !is_ident("a;drop")
+    assert !is_ident("")
+}
+
+test "a gt filter parses" {
+    let f: Filter = parse_filter("age", "gt.18")?
+    assert f.op == Op.Gt
+    assert f.value == "18"
+    assert !f.negate
+}
+
+test "not in filter parses with quotes" {
+    let f: Filter = parse_filter("tag", "not.in.(a,\"b,c\",d)")?
+    assert f.negate
+    assert f.op == Op.In
+    assert f.list.len() == 3
+    assert f.list[1] == "b,c"
+}
+
+test "values may contain dots" {
+    let f: Filter = parse_filter("email", "eq.a.b@example.com")?
+    assert f.value == "a.b@example.com"
+}
+
+test "order with options parses" {
+    let s: Vec<Sort> = parse_order("name.desc.nullslast,id")?
+    assert s.len() == 2
+    assert s[0].desc
+    assert s[0].nulls == "last"
+    assert !s[1].desc
+}
+
+test "a full plan parses" {
+    let pairs: Vec<(str, str)> = [("select", "id,title"), ("done", "eq.false"), ("order", "id.asc"), ("limit", "5")]
+    let p: Plan = parse_plan(pairs)?
+    assert p.select.len() == 2
+    assert p.filters.len() == 1
+    assert p.limit == Option<u64>.Some(5)
+}
+
+test "star select means all columns" {
+    let cols: Vec<str> = parse_select("*")?
+    assert cols.len() == 0
+}

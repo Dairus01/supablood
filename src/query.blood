@@ -1,0 +1,216 @@
+/// Parses PostgREST style query strings (`?select=a,b&age=gt.18&order=name.desc&limit=10`)
+/// into a `Plan`. Pure code, no database or network.
+namespace supablood
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Eq
+    Neq
+    Gt
+    Gte
+    Lt
+    Lte
+    Like
+    Ilike
+    Is
+    In
+}
+
+@derive(Eq, Show)
+pub struct Filter {
+    pub col: str
+    pub op: Op
+    pub negate: bool = false
+    pub value: str = ""
+    pub list: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct Sort {
+    pub col: str
+    pub desc: bool = false
+    pub nulls: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Plan {
+    pub select: Vec<str> = []
+    pub filters: Vec<Filter> = []
+    pub order: Vec<Sort> = []
+    pub limit: Option<u64> = .None
+    pub offset: Option<u64> = .None
+    pub on_conflict: str = ""
+}
+
+@derive(Eq, Show)
+pub struct BadQuery {
+    pub message: str
+}
+
+/// True for a plain SQL identifier: a letter or `_`, then letters, digits or `_`.
+pub fn is_ident(s: str) -> bool {
+    if s.len() == 0 || s.len() > 63 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let letter: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        let digit: bool = b >= '0' && b <= '9'
+        if !letter && !(digit && i > 0) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_op(s: str) -> Op fails { BadQuery } {
+    if s == "eq" { return .Eq }
+    if s == "neq" { return .Neq }
+    if s == "gt" { return .Gt }
+    if s == "gte" { return .Gte }
+    if s == "lt" { return .Lt }
+    if s == "lte" { return .Lte }
+    if s == "like" { return .Like }
+    if s == "ilike" { return .Ilike }
+    if s == "is" { return .Is }
+    if s == "in" { return .In }
+    fail BadQuery { message: "unknown operator: $s" }
+}
+
+priv fn unquote(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        return s[1..s.len() - 1].clone()
+    }
+    s.clone()
+}
+
+/// `(1,2,"a,b")` to `["1", "2", "a,b"]`.
+pub fn parse_in_list(raw: str) -> Vec<str> fails { BadQuery } {
+    if raw.len() < 2 || raw.byte(0) != '(' || raw.byte(raw.len() - 1) != ')' {
+        fail BadQuery { message: "in needs a list like (1,2,3)" }
+    }
+    let inner: str = raw[1..raw.len() - 1].clone()
+    let out: Vec<str> = []
+    if inner.len() == 0 {
+        return out
+    }
+    let start: u64 = 0
+    let quoted: bool = false
+    for i in 0..inner.len() {
+        let b: u8 = inner.byte(i)
+        if b == '"' {
+            quoted = !quoted
+        } else if b == ',' && !quoted {
+            out.push(unquote(inner[start..i].trim()))
+            start = i + 1
+        }
+    }
+    out.push(unquote(inner[start..].trim()))
+    out
+}
+
+/// `age`, `gt.18` to a filter. `not.` in front negates it.
+pub fn parse_filter(col: str, raw: str) -> Filter fails { BadQuery } {
+    if !is_ident(col) {
+        fail BadQuery { message: "bad column name: $col" }
+    }
+    let negate: bool = raw.starts_with("not.")
+    let rest: str = if negate { raw[4..].clone() } else { raw.clone() }
+    let dot: u64 = rest.find(".") ?? rest.len()
+    if dot >= rest.len() {
+        fail BadQuery { message: "filter on $col needs an operator, like eq.1" }
+    }
+    let op: Op = parse_op(rest[0..dot].clone())?
+    let value: str = rest[dot + 1..].clone()
+    if op is .In {
+        let list: Vec<str> = parse_in_list(value)?
+        return Filter { col: col.clone(), op, negate, list }
+    }
+    Filter { col: col.clone(), op, negate, value }
+}
+
+/// `*` means every column and returns an empty list.
+pub fn parse_select(raw: str) -> Vec<str> fails { BadQuery } {
+    let out: Vec<str> = []
+    let t: str = raw.trim()
+    if t == "*" || t.len() == 0 {
+        return out
+    }
+    for part in t.split(",") {
+        let c: str = part.trim()
+        if !is_ident(c) {
+            fail BadQuery { message: "select supports plain column names for now: $c" }
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// `name.desc.nullslast,id` to sorts.
+pub fn parse_order(raw: str) -> Vec<Sort> fails { BadQuery } {
+    let out: Vec<Sort> = []
+    for part in raw.split(",") {
+        let bits: Vec<str> = part.trim().split(".")
+        if bits.len() == 0 {
+            continue
+        }
+        let col: str = bits[0].clone()
+        if !is_ident(col) {
+            fail BadQuery { message: "bad order column: $col" }
+        }
+        let desc: bool = false
+        let nulls: str = ""
+        for j in 1..bits.len() {
+            let w: str = bits[j].clone()
+            if w == "desc" {
+                desc = true
+            } else if w == "asc" {
+                desc = false
+            } else if w == "nullsfirst" {
+                nulls = "first"
+            } else if w == "nullslast" {
+                nulls = "last"
+            } else {
+                fail BadQuery { message: "bad order option: $w" }
+            }
+        }
+        out.push(Sort { col, desc, nulls })
+    }
+    out
+}
+
+pub fn parse_count(raw: str) -> u64 fails { BadQuery } {
+    let n: u64 = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => fail BadQuery { message: "not a number: $raw" },
+        std.Overflow => fail BadQuery { message: "number too large: $raw" },
+    }
+    n
+}
+
+/// Turns decoded query pairs into a plan. Unknown keys are column filters.
+pub fn parse_plan(pairs: [(str, str)]) -> Plan fails { BadQuery } {
+    let plan: Plan = Plan {}
+    for p in pairs {
+        let k: str = p.0.clone()
+        let v: str = p.1.clone()
+        if k == "select" {
+            plan.select = parse_select(v)?
+        } else if k == "order" {
+            plan.order = parse_order(v)?
+        } else if k == "limit" {
+            plan.limit = .Some(parse_count(v)?)
+        } else if k == "offset" {
+            plan.offset = .Some(parse_count(v)?)
+        } else if k == "on_conflict" {
+            if !is_ident(v) {
+                fail BadQuery { message: "bad on_conflict column: $v" }
+            }
+            plan.on_conflict = v
+        } else if k == "columns" {
+            // supabase-js sends this for inserts; the body keys are used instead
+        } else {
+            plan.filters.push(parse_filter(k, v)?)
+        }
+    }
+    plan
+}

@@ -1,0 +1,60 @@
+namespace supablood
+
+pub const VERSION: str = "0.1.0"
+
+/// Runs schema.sql from the current folder, if it is there.
+pub fn run_schema_file() needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists("schema.sql")? {
+        let text: str = std.sys.Fs.read_text("schema.sql")?
+        sql.exec_script(text)?
+    }
+}
+
+pub fn port_of() -> u16 needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var("PORT") ?? "54321"
+    let n: u64 = std.num.parse_u64(raw) ?? 54321
+    if n == 0 || n > 65535 {
+        return 54321
+    }
+    n.to_u16()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let code: u8 = try {
+            provide { crypto.Unaudited } {
+                provide { sql.sqlite.Open("supablood.db", .{}) } {
+                    sql.exec_script(AUTH_SCHEMA)?
+                    run_schema_file()?
+                    let keys: Keys = load_keys()?
+                    let port: u16 = port_of()
+                    std.sys.Stdio.eprintln("supablood $VERSION")
+                    std.sys.Stdio.eprintln("API URL: http://127.0.0.1:$port")
+                    std.sys.Stdio.eprintln("anon key: ${keys.anon}")
+                    std.sys.Stdio.eprintln("service_role key: ${keys.service}")
+                    provide { Service(move keys) } {
+                        try {
+                            http.serve(port)?
+                            0u8
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                std.sys.Stdio.eprintln("error: could not start the HTTP server on port $port")
+                                1u8
+                            }
+                            err => {
+                                std.sys.Stdio.eprintln("error: ${std.text.show(err)}")
+                                1u8
+                            }
+                        }
+                    }
+                }
+            }
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("error: ${std.text.show(err)}")
+                1u8
+            }
+        }
+        code
+    }
+}

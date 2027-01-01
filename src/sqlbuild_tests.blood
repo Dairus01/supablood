@@ -1,0 +1,19 @@
+namespace supablood
+
+test "select with filters and order builds bound sql" {
+    let p: Plan = parse_plan([("id", "gt.2"), ("title", "ilike.*milk*"), ("order", "id.desc"), ("limit", "3")])?
+    let b: Built = build_select("todos", ["id", "title"], p)
+    assert b.text == "SELECT json_object('id', \"id\", 'title', \"title\") AS j FROM \"todos\" WHERE \"id\" > ? AND lower(\"title\") LIKE lower(?) ORDER BY \"id\" DESC LIMIT ?"
+    assert b.params.len() == 3
+}
+
+test "numbers bind as numbers and words as text" {
+    assert bind_value("12") == sql.int(12)
+    assert bind_value("true") == sql.int(1)
+    assert bind_value("milk") == sql.text("milk")
+}
+
+test "insert reads values from the json body" {
+    let b: Built = build_insert("todos", ["title"], ["id", "title"], "[{\"title\":\"a\"}]", true, "", false, false)
+    assert b.text == "INSERT INTO \"todos\" (\"title\") SELECT json_extract(value, '$.title') FROM json_each(?) WHERE true RETURNING json_object('id', \"id\", 'title', \"title\") AS j"
+}

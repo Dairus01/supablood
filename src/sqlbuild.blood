@@ -1,0 +1,267 @@
+/// Builds parameterized SQL from a `Plan`. Every identifier is checked with `is_ident`
+/// before it is quoted, and every value is sent as a bound parameter.
+namespace supablood
+
+pub struct Built {
+    pub text: str
+    pub params: Vec<sql.Val>
+}
+
+pub fn qi(name: str) -> str {
+    "\"$name\""
+}
+
+/// Binds a filter value: integers and decimals as numbers, true and false as 1 and 0,
+/// everything else as text.
+pub fn bind_value(v: str) -> sql.Val {
+    if v == "true" {
+        return sql.int(1)
+    }
+    if v == "false" {
+        return sql.int(0)
+    }
+    let as_int: Option<i64> = try std.num.parse_i64(v)
+    if as_int is .Some(n) {
+        return sql.int(n)
+    }
+    let looks_decimal: bool = v.len() > 0 && v.contains(".") && !v.contains(" ")
+    if looks_decimal {
+        let as_real: Option<f64> = try std.num.parse_f64(v)
+        if as_real is .Some(x) {
+            return sql.real(x)
+        }
+    }
+    sql.text(v)
+}
+
+/// PostgREST uses `*` as the wildcard in like patterns.
+pub fn star_to_percent(v: str) -> str {
+    v.replace("*", "%")
+}
+
+pub fn push_json_object(mut s: str, cols: [str]) {
+    s.push("json_object(")
+    for i in 0..cols.len() {
+        if i > 0 {
+            s.push(", ")
+        }
+        let c: str = cols[i].clone()
+        s.push("'$c', ${qi(c)}")
+    }
+    s.push(")")
+}
+
+pub fn push_where(mut s: str, mut params: Vec<sql.Val>, filters: [Filter]) {
+    let first: bool = true
+    for f in filters {
+        if first {
+            s.push(" WHERE ")
+        } else {
+            s.push(" AND ")
+        }
+        first = false
+        if f.negate {
+            s.push("NOT (")
+        }
+        let c: str = qi(f.col)
+        match f.op {
+            .Eq => {
+                s.push("$c = ?")
+                params.push(bind_value(f.value))
+            }
+            .Neq => {
+                s.push("$c <> ?")
+                params.push(bind_value(f.value))
+            }
+            .Gt => {
+                s.push("$c > ?")
+                params.push(bind_value(f.value))
+            }
+            .Gte => {
+                s.push("$c >= ?")
+                params.push(bind_value(f.value))
+            }
+            .Lt => {
+                s.push("$c < ?")
+                params.push(bind_value(f.value))
+            }
+            .Lte => {
+                s.push("$c <= ?")
+                params.push(bind_value(f.value))
+            }
+            .Like => {
+                s.push("$c LIKE ?")
+                params.push(sql.text(star_to_percent(f.value)))
+            }
+            .Ilike => {
+                s.push("lower($c) LIKE lower(?)")
+                params.push(sql.text(star_to_percent(f.value)))
+            }
+            .Is => {
+                if f.value == "null" {
+                    s.push("$c IS NULL")
+                } else if f.value == "true" {
+                    s.push("$c = 1")
+                } else if f.value == "false" {
+                    s.push("$c = 0")
+                } else {
+                    s.push("$c IS ?")
+                    params.push(bind_value(f.value))
+                }
+            }
+            .In => {
+                if f.list.len() == 0 {
+                    s.push("0")
+                } else {
+                    s.push("$c IN (")
+                    for i in 0..f.list.len() {
+                        if i > 0 {
+                            s.push(", ")
+                        }
+                        s.push("?")
+                        params.push(bind_value(f.list[i]))
+                    }
+                    s.push(")")
+                }
+            }
+        }
+        if f.negate {
+            s.push(")")
+        }
+    }
+}
+
+pub fn push_order(mut s: str, order: [Sort]) {
+    for i in 0..order.len() {
+        if i == 0 {
+            s.push(" ORDER BY ")
+        } else {
+            s.push(", ")
+        }
+        let o: Sort = order[i].clone()
+        s.push(qi(o.col))
+        if o.desc {
+            s.push(" DESC")
+        } else {
+            s.push(" ASC")
+        }
+        if o.nulls == "first" {
+            s.push(" NULLS FIRST")
+        } else if o.nulls == "last" {
+            s.push(" NULLS LAST")
+        }
+    }
+}
+
+pub fn push_limit(mut s: str, mut params: Vec<sql.Val>, limit: Option<u64>, offset: Option<u64>) {
+    if limit is .Some(n) {
+        s.push(" LIMIT ?")
+        params.push(sql.int(n.to_i64()))
+    } else if offset is .Some(_) {
+        s.push(" LIMIT -1")
+    }
+    if offset is .Some(o) {
+        s.push(" OFFSET ?")
+        params.push(sql.int(o.to_i64()))
+    }
+}
+
+pub fn build_select(table: str, cols: [str], plan: Plan) -> Built {
+    let s: str = "SELECT "
+    push_json_object(mut s, cols)
+    s.push(" AS j FROM ${qi(table)}")
+    let params: Vec<sql.Val> = []
+    push_where(mut s, mut params, plan.filters)
+    push_order(mut s, plan.order)
+    push_limit(mut s, mut params, plan.limit, plan.offset)
+    Built { text: s, params }
+}
+
+pub fn build_count(table: str, plan: Plan) -> Built {
+    let s: str = "SELECT count(*) FROM ${qi(table)}"
+    let params: Vec<sql.Val> = []
+    push_where(mut s, mut params, plan.filters)
+    Built { text: s, params }
+}
+
+/// `rows_json` is a JSON array of objects. `keys` are the body keys that are table columns.
+pub fn build_insert(table: str, keys: [str], ret_cols: [str], rows_json: str, returning: bool, on_conflict: str, merge: bool, ignore: bool) -> Built {
+    let s: str = "INSERT INTO ${qi(table)} ("
+    for i in 0..keys.len() {
+        if i > 0 {
+            s.push(", ")
+        }
+        s.push(qi(keys[i]))
+    }
+    s.push(") SELECT ")
+    for i in 0..keys.len() {
+        if i > 0 {
+            s.push(", ")
+        }
+        let k: str = keys[i].clone()
+        s.push("json_extract(value, '$.$k')")
+    }
+    s.push(" FROM json_each(?) WHERE true")
+    let params: Vec<sql.Val> = [sql.text(rows_json)]
+    if on_conflict.len() > 0 && (merge || ignore) {
+        s.push(" ON CONFLICT(${qi(on_conflict)}) DO ")
+        if ignore {
+            s.push("NOTHING")
+        } else {
+            s.push("UPDATE SET ")
+            let n: u64 = 0
+            for i in 0..keys.len() {
+                if keys[i] != on_conflict {
+                    if n > 0 {
+                        s.push(", ")
+                    }
+                    let k: str = qi(keys[i])
+                    s.push("$k = excluded.$k")
+                    n += 1
+                }
+            }
+            if n == 0 {
+                let k: str = qi(on_conflict)
+                s.push("$k = excluded.$k")
+            }
+        }
+    }
+    if returning {
+        s.push(" RETURNING ")
+        push_json_object(mut s, ret_cols)
+        s.push(" AS j")
+    }
+    Built { text: s, params }
+}
+
+pub fn build_update(table: str, keys: [str], ret_cols: [str], body_json: str, plan: Plan, returning: bool) -> Built {
+    let s: str = "UPDATE ${qi(table)} SET "
+    let params: Vec<sql.Val> = []
+    for i in 0..keys.len() {
+        if i > 0 {
+            s.push(", ")
+        }
+        let k: str = keys[i].clone()
+        s.push("${qi(k)} = json_extract(?, '$.$k')")
+        params.push(sql.text(body_json))
+    }
+    push_where(mut s, mut params, plan.filters)
+    if returning {
+        s.push(" RETURNING ")
+        push_json_object(mut s, ret_cols)
+        s.push(" AS j")
+    }
+    Built { text: s, params }
+}
+
+pub fn build_delete(table: str, ret_cols: [str], plan: Plan, returning: bool) -> Built {
+    let s: str = "DELETE FROM ${qi(table)}"
+    let params: Vec<sql.Val> = []
+    push_where(mut s, mut params, plan.filters)
+    if returning {
+        s.push(" RETURNING ")
+        push_json_object(mut s, ret_cols)
+        s.push(" AS j")
+    }
+    Built { text: s, params }
+}
