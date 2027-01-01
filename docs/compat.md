@@ -22,8 +22,8 @@ Known gaps in calls that work: `select` takes plain column names only (no embedd
 | Auth | `auth.signOut()` | works |
 | Auth | `auth.signInWithOAuth()`, magic links | not planned |
 | Realtime | `channel().on('postgres_changes', ...)` | works, with row level security and filters |
-| Storage | `storage.from(b).upload()` | not yet |
-| Storage | `storage.from(b).download()` | not yet |
-| Storage | `storage.from(b).list()` | not yet |
-| Storage | `storage.from(b).remove()` | not yet |
+| Storage | `storage.from(b).upload()` | works |
+| Storage | `storage.from(b).download()` | works |
+| Storage | `storage.from(b).list()` | works |
+| Storage | `storage.from(b).remove()` | works |
 | Functions | `functions.invoke()` | not planned |

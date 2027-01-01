@@ -9,7 +9,7 @@ Keep `supabase-js`. Change 1 line. Written in [Blood](https://blood-lang.org).
 </div>
 
 > [!WARNING]
-> **Early work in progress.** REST, email login, row level security and realtime work today and are tested with the real `supabase-js` on every push. Storage is not built yet. Blood itself is pre alpha and its crypto is not audited. Do not use this for real user data.
+> **Early work in progress.** REST, email login, row level security, realtime and file storage work today and are tested with the real `supabase-js` on every push. Blood itself is pre alpha and its crypto is not audited. Do not use this for real user data.
 
 ## The idea
 
@@ -72,6 +72,19 @@ supabase
 - `filter: "column=eq.value"` works, and so do `neq`, `gt`, `gte`, `lt` and `lte`.
 - Like Supabase's default, `old` on an update or delete holds only the `id`.
 
+## Storage
+
+Files live inside `supablood.db`, so your whole backend is still two files. Buckets are made with the `service_role` key, and files use the normal supabase-js calls:
+
+```js
+await supabase.storage.from("avatars").upload(`${user.id}/me.png`, file);
+const { data } = await supabase.storage.from("avatars").download(`${user.id}/me.png`);
+```
+
+- Who may read and write files comes from a `[storage_objects]` section in `policies.toml`, with the columns `id`, `bucket_id`, `name` and `owner`. The example lets each user use a folder named after their user id.
+- A public bucket serves files at `/storage/v1/object/public/<bucket>/<path>` with no key, so `getPublicUrl` works.
+- Bucket size limits and allowed file types are checked. Uploads can be up to 50 MB.
+
 ## What is being built
 
 - [x] REST, PostgREST style: `select`, `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`, `ilike`, `in`, `is`, `not`, `order`, `limit`, `offset`, `range`, `single`, `maybeSingle`, `count: 'exact'`, insert one or many, update, delete, upsert
@@ -79,7 +92,7 @@ supabase
 - [x] `anon` and `service_role` keys
 - [x] Row level security from `policies.toml`, using `auth.uid()` and `auth.role()`
 - [x] Realtime: `postgres_changes` over WebSocket, on the same port, with row level security and `eq` style filters
-- [ ] Storage: upload, download, list and delete files in buckets
+- [x] Storage: buckets, upload, download, update, list and remove files, public buckets, with access rules from `policies.toml`
 - [ ] A small dashboard to browse tables and users
 
 Every supabase-js call and whether it works is tracked in [docs/compat.md](docs/compat.md). A feature is only ticked when the real `supabase-js` test in [tests/compat](tests/compat) passes.
@@ -90,7 +103,7 @@ Postgres wire protocol, SQL functions and RPC, edge functions, sending email, OA
 
 ## Size
 
-The Linux x86-64 binary built by CI is about 5.5 MB, and that is the whole server: HTTP, WebSocket realtime, SQLite, JWTs, password hashing and row level security, with nothing else to install.
+The Linux x86-64 binary built by CI is about 5.5 MB, and that is the whole server: HTTP, WebSocket realtime, file storage, SQLite, JWTs, password hashing and row level security, with nothing else to install.
 
 ## Benchmarks
 

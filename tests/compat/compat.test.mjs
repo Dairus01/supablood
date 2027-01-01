@@ -304,9 +304,13 @@ test("storage: buckets, upload, list, download, update and remove", async () => 
   assert.equal((await files.upload(`${aliceId}/hello.txt`, new Blob(["upserted"]), { upsert: true })).error, null);
   assert.equal(await (await files.download(`${aliceId}/hello.txt`)).data.text(), "upserted");
 
-  const rm = await files.remove([`${aliceId}/hello.txt`, `${aliceId}/data.bin`]);
+  const big = new Uint8Array(3 * 1024 * 1024).map((_, i) => i % 251);
+  assert.equal((await files.upload(`${aliceId}/big.bin`, new Blob([big]))).error, null, "a 3 MB file uploads");
+  assert.deepEqual(new Uint8Array(await (await files.download(`${aliceId}/big.bin`)).data.arrayBuffer()), big);
+
+  const rm = await files.remove([`${aliceId}/hello.txt`, `${aliceId}/data.bin`, `${aliceId}/big.bin`]);
   assert.equal(rm.error, null);
-  assert.equal(rm.data.length, 2);
+  assert.equal(rm.data.length, 3);
   assert.deepEqual((await files.list(aliceId)).data, []);
   assert.equal((await admin.storage.deleteBucket(bucket)).error, null);
 });
