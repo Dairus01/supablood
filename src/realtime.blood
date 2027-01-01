@@ -177,6 +177,10 @@ pub fn on_message(mut c: WsConn, text: str, keys: Keys, mut next_sub: i64) needs
         }
         drop_topic(mut c, m.topic)
         let rows: Vec<SubRow> = sql.query_as<SubRow>("SELECT coalesce(CAST(json_extract(value, '$.event') AS TEXT), '*') AS event, coalesce(CAST(json_extract(value, '$.table') AS TEXT), '') AS tbl, coalesce(CAST(json_extract(value, '$.filter') AS TEXT), '') AS filter, coalesce(CAST(json_extract(value, '$.schema') AS TEXT), '') AS schema FROM json_each(?, '$.config.postgres_changes') ORDER BY key", [sql.text(m.payload)])?
+        let jref: str = match m.join_ref {
+            .Some(j) => j.clone(),
+            .None => "",
+        }
         let out: str = "["
         for i in 0..rows.len() {
             let id: i64 = next_sub
@@ -188,7 +192,7 @@ pub fn on_message(mut c: WsConn, text: str, keys: Keys, mut next_sub: i64) needs
             let table_json: str = if rows[i].tbl.len() == 0 { "null" } else { std.json.encode(rows[i].tbl) }
             let schema_json: str = if rows[i].schema.len() == 0 { "null" } else { std.json.encode(rows[i].schema) }
             out.push("{\"id\":$id,\"event\":${std.json.encode(rows[i].event)},\"schema\":$schema_json,\"table\":$table_json,\"filter\":$filter_json}")
-            c.subs.push(Sub { id, topic: m.topic.clone(), join_ref: m.join_ref ?? "", event: rows[i].event.clone(), table: rows[i].tbl.clone(), filter: rows[i].filter.clone() })
+            c.subs.push(Sub { id, topic: m.topic.clone(), join_ref: jref.clone(), event: rows[i].event.clone(), table: rows[i].tbl.clone(), filter: rows[i].filter.clone() })
         }
         out.push("]")
         ws_reply(mut c, m, "{\"postgres_changes\":$out}")

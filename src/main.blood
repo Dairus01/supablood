@@ -73,8 +73,8 @@ pub fn main() -> u8 {
                                 std.sys.Stdio.eprintln("error: could not start the HTTP server on port $port")
                                 1u8
                             }
-                            err => {
-                                std.sys.Stdio.eprintln("error: ${std.text.show(err)}")
+                            _ => {
+                                std.sys.Stdio.eprintln("error: the server stopped because of a database or routing error")
                                 1u8
                             }
                         }
