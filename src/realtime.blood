@@ -135,7 +135,7 @@ pub fn ws_send(mut c: WsConn, text: str) needs { std.sys.Net } {
     if c.dead {
         return
     }
-    let body: std.bytes.Bytes = std.bytes.of_str(text)
+    let body: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
     let frame: std.bytes.Bytes = http.ws_encode_frame(true, 1u8, body.view_of(), .None)
     match (try std.sys.Net.send(c.fd, frame.view_of())) {
         .Ok(_) => (),

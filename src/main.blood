@@ -55,7 +55,12 @@ pub fn main() -> u8 {
                     let rt_keys: Keys = Keys { secret: keys.secret.clone(), anon: keys.anon.clone(), service: keys.service.clone() }
                     let rt_rules: Vec<Rule> = load_rules()?
                     let inbox = std.sync.Shared.new_mutex(RtInbox {})
-                    defer std.sync.Shared.release_mutex(move inbox)
+                    defer std.sync.Shared.release_mutex_with(move inbox, |move v: RtInbox| {
+                        let RtInbox { metas: _, fresh } = move v
+                        for d in move fresh {
+                            let _ = http.DetachedConn.into_raw(move d)
+                        }
+                    })
                     provide { Service(move keys, move rules) } {
                         try {
                             let app_router: http.Router = http.compile_app()?
