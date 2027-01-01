@@ -187,9 +187,87 @@ test("row level security: public read, logged in write", async () => {
   assert.equal(noDelete.data.length, 0, "notes has no delete rule, so nothing is deleted");
 });
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function until(check, ms = 6000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (check()) return true;
+    await sleep(50);
+  }
+  return check();
+}
+
+function join(channel) {
+  return new Promise((resolve, reject) => {
+    channel.subscribe((status, err) => {
+      if (status === "SUBSCRIBED") resolve();
+      else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") reject(err ?? new Error(status));
+    });
+  });
+}
+
+test("realtime: alice sees her changes live and bob does not", async () => {
+  const aliceGot = [];
+  const bobGot = [];
+  const a = alice
+    .channel("alice-todos")
+    .on("postgres_changes", { event: "*", schema: "public", table: "todos" }, (p) => aliceGot.push(p));
+  const b = bob
+    .channel("bob-todos")
+    .on("postgres_changes", { event: "*", schema: "public", table: "todos" }, (p) => bobGot.push(p));
+  await join(a);
+  await join(b);
+
+  const ins = await alice.from("todos").insert({ title: "live one", user_id: aliceId }).select().single();
+  assert.equal(ins.error, null);
+  assert.ok(await until(() => aliceGot.some((p) => p.eventType === "INSERT")), "alice got no insert event");
+  const got = aliceGot.find((p) => p.eventType === "INSERT");
+  assert.equal(got.table, "todos");
+  assert.equal(got.new.title, "live one");
+  assert.equal(got.new.user_id, aliceId);
+
+  const upd = await alice.from("todos").update({ title: "live two" }).eq("id", ins.data.id);
+  assert.equal(upd.error, null);
+  assert.ok(await until(() => aliceGot.some((p) => p.eventType === "UPDATE")), "alice got no update event");
+  assert.equal(aliceGot.find((p) => p.eventType === "UPDATE").new.title, "live two");
+
+  const del = await alice.from("todos").delete().eq("id", ins.data.id);
+  assert.equal(del.error, null);
+  assert.ok(await until(() => aliceGot.some((p) => p.eventType === "DELETE")), "alice got no delete event");
+  assert.equal(aliceGot.find((p) => p.eventType === "DELETE").old.id, ins.data.id);
+
+  await sleep(300);
+  assert.equal(bobGot.filter((p) => p.eventType !== "DELETE").length, 0, "bob saw alice's row");
+  await alice.removeChannel(a);
+  await bob.removeChannel(b);
+});
+
+test("realtime: a filter only sends matching rows", async () => {
+  const got = [];
+  const c = admin
+    .channel("admin-notes")
+    .on("postgres_changes", { event: "INSERT", schema: "public", table: "notes", filter: "body=eq.wanted" }, (p) => got.push(p));
+  await join(c);
+  assert.equal((await admin.from("notes").insert({ body: "not this" })).error, null);
+  assert.equal((await admin.from("notes").insert({ body: "wanted" })).error, null);
+  assert.ok(await until(() => got.length > 0), "no filtered event arrived");
+  await sleep(300);
+  assert.equal(got.length, 1);
+  assert.equal(got[0].new.body, "wanted");
+  await admin.removeChannel(c);
+});
+
 test("auth: log out", async () => {
   for (const client of [alice, bob]) {
     const out = await client.auth.signOut();
     assert.equal(out.error, null);
+  }
+});
+
+test("realtime: close the sockets", async () => {
+  for (const c of [alice, bob, anon, admin]) {
+    await c.removeAllChannels();
+    c.realtime.disconnect();
   }
 });

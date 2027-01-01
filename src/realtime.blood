@@ -1,0 +1,515 @@
+/// Realtime: live insert, update and delete events over WebSocket. It speaks the Phoenix
+/// protocol that supabase-js uses for `channel().on("postgres_changes", ...)`, so the stock
+/// client works unchanged. SQLite triggers write each change to `_realtime_changes`, and the
+/// serve loop sends each one to every subscriber whose select policy lets them see the row.
+namespace supablood
+
+pub const RT_SCHEMA: str = "CREATE TABLE IF NOT EXISTS _realtime_changes (id INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, op TEXT NOT NULL, new_row TEXT, old_row TEXT, at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')));"
+
+/// The route id of `/realtime/v1/websocket`, after the REST and auth routes.
+pub const WS_ROUTE: u32 = 16
+
+/// Reads one Phoenix message, in the 2.0.0 array form or the 1.0.0 object form.
+pub const MSG_SQL: str = "SELECT CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[0]') ELSE json_extract(m, '$.join_ref') END AS TEXT) AS join_ref, CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[1]') ELSE json_extract(m, '$.ref') END AS TEXT) AS msg_ref, coalesce(CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[2]') ELSE json_extract(m, '$.topic') END AS TEXT), '') AS topic, coalesce(CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[3]') ELSE json_extract(m, '$.event') END AS TEXT), '') AS event, coalesce(json(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[4]') ELSE json_extract(m, '$.payload') END), '{}') AS payload FROM (SELECT ? AS m) WHERE json_valid(m)"
+
+@derive(sql.Row)
+pub struct ChangeRow {
+    pub id: i64
+    pub tbl: str
+    pub op: str
+    pub new_row: Option<str>
+    pub old_row: Option<str>
+    pub at: str
+}
+
+@derive(sql.Row)
+pub struct MsgRow {
+    pub join_ref: Option<str>
+    pub msg_ref: Option<str>
+    pub topic: str
+    pub event: str
+    pub payload: str
+}
+
+@derive(sql.Row)
+pub struct SubRow {
+    pub event: str
+    pub tbl: str
+    pub filter: str
+    pub schema: str
+}
+
+@derive(sql.Row)
+pub struct TextRow {
+    pub v: Option<str>
+}
+
+pub struct Sub {
+    pub id: i64
+    pub topic: str
+    pub join_ref: str
+    pub event: str
+    pub table: str
+    pub filter: str
+}
+
+/// What the upgrade request told us about a socket, kept until the socket is handed over.
+pub struct WsMeta {
+    pub slot: u32
+    pub gen: u32
+    pub v2: bool
+    pub role: str
+    pub uid: str
+}
+
+/// Sockets the HTTP server has handed over, and what we learned about each one.
+pub struct RtInbox {
+    pub metas: Vec<WsMeta> = []
+    pub fresh: Vec<http.DetachedConn> = []
+}
+
+pub struct WsConn {
+    pub fd: std.os.Fd
+    pub rx: std.bytes.Bytes
+    pub v2: bool
+    pub caller: Caller
+    pub subs: Vec<Sub>
+    pub dead: bool
+}
+
+/// Adds insert, update and delete triggers to every user table.
+pub fn install_triggers() needs { sql.Db } fails { sql.Error } {
+    let names: Vec<NameRow> = sql.query_as<NameRow>("SELECT name FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 1) <> '_' AND name NOT LIKE 'sqlite%'", [])?
+    for n in names {
+        let t: str = n.name.clone()
+        if !is_ident(t) {
+            continue
+        }
+        let cols: Vec<str> = table_columns(t)?
+        let new_obj: str = row_object("NEW", cols)
+        let old_obj: str = row_object("OLD", cols)
+        let lit: str = sql_lit(t)
+        let ti: str = qi("_rt_${t}_i")
+        let tu: str = qi("_rt_${t}_u")
+        let td: str = qi("_rt_${t}_d")
+        let tq: str = qi(t)
+        let s: str = ""
+        s.push("DROP TRIGGER IF EXISTS $ti; DROP TRIGGER IF EXISTS $tu; DROP TRIGGER IF EXISTS $td;")
+        s.push(" CREATE TRIGGER $ti AFTER INSERT ON $tq BEGIN INSERT INTO _realtime_changes (tbl, op, new_row) VALUES ($lit, 'INSERT', $new_obj); END;")
+        s.push(" CREATE TRIGGER $tu AFTER UPDATE ON $tq BEGIN INSERT INTO _realtime_changes (tbl, op, new_row, old_row) VALUES ($lit, 'UPDATE', $new_obj, $old_obj); END;")
+        s.push(" CREATE TRIGGER $td AFTER DELETE ON $tq BEGIN INSERT INTO _realtime_changes (tbl, op, old_row) VALUES ($lit, 'DELETE', $old_obj); END;")
+        sql.exec_script(s)?
+    }
+}
+
+/// `json_object('a', NEW."a", ...)` for a trigger.
+pub fn row_object(side: str, cols: [str]) -> str {
+    let s: str = "json_object("
+    for i in 0..cols.len() {
+        if i > 0 {
+            s.push(", ")
+        }
+        s.push("${sql_lit(cols[i])}, ${side}.${qi(cols[i])}")
+    }
+    s.push(")")
+    s
+}
+
+/// One Phoenix message as text, in the form the client asked for.
+pub fn phx_text(v2: bool, join_ref: str, msg_ref: str, topic: str, event: str, payload: str) -> str {
+    let jr: str = if join_ref.len() == 0 { "null" } else { std.json.encode(join_ref) }
+    let mr: str = if msg_ref.len() == 0 { "null" } else { std.json.encode(msg_ref) }
+    if v2 {
+        "[$jr,$mr,${std.json.encode(topic)},${std.json.encode(event)},$payload]"
+    } else {
+        "{\"join_ref\":$jr,\"ref\":$mr,\"topic\":${std.json.encode(topic)},\"event\":${std.json.encode(event)},\"payload\":$payload}"
+    }
+}
+
+pub fn ok_reply(response: str) -> str {
+    "{\"status\":\"ok\",\"response\":$response}"
+}
+
+/// Sends one text frame. A failed send marks the socket dead.
+pub fn ws_send(mut c: WsConn, text: str) needs { std.sys.Net } {
+    if c.dead {
+        return
+    }
+    let body: std.bytes.Bytes = std.bytes.of_str(text)
+    let frame: std.bytes.Bytes = http.ws_encode_frame(true, 1u8, body.view_of(), .None)
+    match (try std.sys.Net.send(c.fd, frame.view_of())) {
+        .Ok(_) => (),
+        .Err(_) => { c.dead = true },
+    }
+}
+
+pub fn ws_reply(mut c: WsConn, m: MsgRow, response: str) needs { std.sys.Net } {
+    let text: str = phx_text(c.v2, m.join_ref ?? "", m.msg_ref ?? "", m.topic, "phx_reply", ok_reply(response))
+    ws_send(mut c, text)
+}
+
+/// The caller named by an access token, or `.None` when the token is not valid.
+pub fn caller_of_token(keys: Keys, token: str) -> Option<Caller> needs { crypto.Crypto, std.sys.Clock } {
+    let claims: TokenClaims = verify_token(keys.secret, token, now_s()) catch {
+        _ => return .None,
+    }
+    .Some(Caller { role: claims.role.clone(), uid: claims.sub.clone() })
+}
+
+pub fn token_in(payload: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let row: Option<TextRow> = sql.query_opt<TextRow>("SELECT CAST(json_extract(?, '$.access_token') AS TEXT) AS v", [sql.text(payload)])?
+    match row {
+        .Some(r) => r.v,
+        .None => .None,
+    }
+}
+
+/// Handles one message from a client.
+pub fn on_message(mut c: WsConn, text: str, keys: Keys, mut next_sub: i64) needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Net } fails { sql.Error } {
+    let .Some(m) = sql.query_opt<MsgRow>(MSG_SQL, [sql.text(text)])? else {
+        return
+    }
+    if m.event == "phx_join" {
+        if token_in(m.payload)? is .Some(tok) {
+            if caller_of_token(keys, tok) is .Some(who) {
+                c.caller = who
+            }
+        }
+        drop_topic(mut c, m.topic)
+        let rows: Vec<SubRow> = sql.query_as<SubRow>("SELECT coalesce(CAST(json_extract(value, '$.event') AS TEXT), '*') AS event, coalesce(CAST(json_extract(value, '$.table') AS TEXT), '') AS tbl, coalesce(CAST(json_extract(value, '$.filter') AS TEXT), '') AS filter, coalesce(CAST(json_extract(value, '$.schema') AS TEXT), '') AS schema FROM json_each(?, '$.config.postgres_changes') ORDER BY key", [sql.text(m.payload)])?
+        let out: str = "["
+        for i in 0..rows.len() {
+            let id: i64 = next_sub
+            next_sub += 1
+            if i > 0 {
+                out.push(",")
+            }
+            let filter_json: str = if rows[i].filter.len() == 0 { "null" } else { std.json.encode(rows[i].filter) }
+            let table_json: str = if rows[i].tbl.len() == 0 { "null" } else { std.json.encode(rows[i].tbl) }
+            let schema_json: str = if rows[i].schema.len() == 0 { "null" } else { std.json.encode(rows[i].schema) }
+            out.push("{\"id\":$id,\"event\":${std.json.encode(rows[i].event)},\"schema\":$schema_json,\"table\":$table_json,\"filter\":$filter_json}")
+            c.subs.push(Sub { id, topic: m.topic.clone(), join_ref: m.join_ref ?? "", event: rows[i].event.clone(), table: rows[i].tbl.clone(), filter: rows[i].filter.clone() })
+        }
+        out.push("]")
+        ws_reply(mut c, m, "{\"postgres_changes\":$out}")
+        return
+    }
+    if m.event == "access_token" {
+        if token_in(m.payload)? is .Some(tok) {
+            if caller_of_token(keys, tok) is .Some(who) {
+                c.caller = who
+            }
+        }
+        ws_reply(mut c, m, "{}")
+        return
+    }
+    if m.event == "phx_leave" {
+        drop_topic(mut c, m.topic)
+    }
+    ws_reply(mut c, m, "{}")
+}
+
+pub fn drop_topic(mut c: WsConn, topic: str) {
+    let kept: Vec<Sub> = []
+    let old: Vec<Sub> = std.mem.take(mut c.subs)
+    for s in move old {
+        if s.topic != topic {
+            kept.push(s)
+        }
+    }
+    c.subs = kept
+}
+
+/// Reads what the socket has and answers each complete frame.
+pub fn pump(mut c: WsConn, keys: Keys, mut next_sub: i64) needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Net } fails { sql.Error } {
+    if c.dead {
+        return
+    }
+    let reads: u64 = 0
+    while reads < 16 {
+        reads += 1
+        match (try std.sys.Net.recv_upto(c.fd, mut c.rx, 65536u64)) {
+            .Ok(n) => {
+                if n == 0 {
+                    c.dead = true
+                    break
+                }
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    c.dead = true
+                }
+                break
+            },
+        }
+    }
+    let frames: u64 = 0
+    while frames < 64 {
+        frames += 1
+        match http.ws_decode_frame(c.rx.view_of(), 1048576u64) {
+            .Incomplete => break,
+            .Frame { frame, consumed } => {
+                c.rx.consume(consumed)
+                if frame.opcode == 1u8 {
+                    let text: str = std.bytes.to_str(frame.payload.view_of()) ?? ""
+                    on_message(mut c, text, keys, mut next_sub)?
+                } else if frame.opcode == 9u8 {
+                    let pong: std.bytes.Bytes = http.ws_encode_frame(true, 10u8, frame.payload.view_of(), .None)
+                    match (try std.sys.Net.send(c.fd, pong.view_of())) {
+                        .Ok(_) => (),
+                        .Err(_) => { c.dead = true },
+                    }
+                } else if frame.opcode == 8u8 {
+                    let bye: std.bytes.Bytes = http.ws_encode_frame(true, 8u8, frame.payload.view_of(), .None)
+                    let _ = try std.sys.Net.send(c.fd, bye.view_of())
+                    c.dead = true
+                    break
+                }
+            },
+            _ => {
+                c.dead = true
+                break
+            },
+        }
+    }
+}
+
+/// Whether `caller` may see `row` of `table`, and whether it passes the channel's filter.
+pub fn visible(rules: [Rule], caller: Caller, table: str, op: str, row: str, filter: str, cols: [str]) -> bool needs { sql.Db } fails { sql.Error } {
+    let guard: str = guard_for(rules, table, "select", caller)
+    if guard == "0" {
+        return false
+    }
+    if op == "DELETE" {
+        return true
+    }
+    let filters: Vec<Filter> = []
+    if filter.len() > 0 {
+        let eq: u64 = filter.find("=") catch {
+            _ => return false,
+        }
+        let col: str = filter[0..eq].clone()
+        let raw: str = filter[eq + 1..filter.len()].clone()
+        if !has_str(cols, col) {
+            return false
+        }
+        let f: Filter = parse_filter(col, raw) catch {
+            _ => return false,
+        }
+        filters.push(f)
+    }
+    if guard.len() == 0 && filters.len() == 0 {
+        return true
+    }
+    let s: str = "SELECT count(*) FROM (SELECT "
+    for i in 0..cols.len() {
+        if i > 0 {
+            s.push(", ")
+        }
+        s.push("json_extract(r, '$.${cols[i]}') AS ${qi(cols[i])}")
+    }
+    s.push(" FROM (SELECT ? AS r)) AS ${qi(table)}")
+    let params: Vec<sql.Val> = [sql.text(row)]
+    push_where(mut s, mut params, filters, guard)
+    let n: i64 = sql.scalar<i64>(s, params)?
+    n > 0
+}
+
+/// The primary key part of a row, which is all Supabase sends as `old` by default.
+pub fn key_part(row: str, cols: [str]) -> str needs { sql.Db } fails { sql.Error } {
+    if !has_str(cols, "id") {
+        return "{}"
+    }
+    let r: Option<TextRow> = sql.query_opt<TextRow>("SELECT json_object('id', json_extract(?, '$.id')) AS v", [sql.text(row)])?
+    match r {
+        .Some(t) => t.v ?? "{}",
+        .None => "{}",
+    }
+}
+
+/// Sends one change to every socket with a channel that wants it.
+pub fn broadcast(mut conns: Vec<WsConn>, ch: ChangeRow, rules: [Rule]) needs { sql.Db, std.sys.Net } fails { sql.Error } {
+    let cols: Vec<str> = table_columns(ch.tbl)?
+    let columns: str = "["
+    for i in 0..cols.len() {
+        if i > 0 {
+            columns.push(",")
+        }
+        columns.push("{\"name\":${std.json.encode(cols[i])},\"type\":\"text\"}")
+    }
+    columns.push("]")
+    let shown_row: str = if ch.op == "DELETE" { ch.old_row ?? "{}" } else { ch.new_row ?? "{}" }
+    let record: str = if ch.op == "DELETE" { "{}" } else { shown_row.clone() }
+    let old_record: str = if ch.op == "INSERT" { "{}" } else { key_part(ch.old_row ?? "{}", cols)? }
+    let op_lower: str = std.text.ascii_lower_str(ch.op)
+    for i in 0..conns.len() {
+        if conns[i].dead {
+            continue
+        }
+        let topics: Vec<str> = []
+        let refs: Vec<str> = []
+        let ids: Vec<str> = []
+        for s in conns[i].subs {
+            let table_ok: bool = s.table.len() == 0 || s.table == "*" || s.table == ch.tbl
+            let event_ok: bool = s.event == "*" || std.text.ascii_lower_str(s.event) == op_lower
+            if !table_ok || !event_ok {
+                continue
+            }
+            if !visible(rules, conns[i].caller, ch.tbl, ch.op, shown_row, s.filter, cols)? {
+                continue
+            }
+            topics.push(s.topic.clone())
+            refs.push(s.join_ref.clone())
+            ids.push("${s.id}")
+        }
+        let done: Vec<str> = []
+        for k in 0..topics.len() {
+            if has_str(done, topics[k]) {
+                continue
+            }
+            done.push(topics[k].clone())
+            let id_list: str = ""
+            for j in 0..topics.len() {
+                if topics[j] == topics[k] {
+                    if id_list.len() > 0 {
+                        id_list.push(",")
+                    }
+                    id_list.push(ids[j])
+                }
+            }
+            let data: str = "{\"schema\":\"public\",\"table\":${std.json.encode(ch.tbl)},\"commit_timestamp\":${std.json.encode(ch.at)},\"type\":${std.json.encode(ch.op)},\"columns\":$columns,\"record\":$record,\"old_record\":$old_record,\"errors\":null}"
+            let payload: str = "{\"ids\":[$id_list],\"data\":$data}"
+            let text: str = phx_text(conns[i].v2, refs[k], "", topics[k], "postgres_changes", payload)
+            ws_send(mut conns[i], text)
+        }
+    }
+}
+
+/// Serves REST, auth and realtime on one port. It runs the HTTP server's reactor itself so it
+/// can keep the WebSocket sockets the server hands over and send them changes between turns.
+pub fn serve_realtime(port: u16, keys: Keys, rules: [Rule], inbox: std.sync.Shared<std.sync.Mutex<RtInbox>>)
+    needs { http.StreamApp, sql.Db, crypto.Crypto, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, http.RouteConflict, sql.Error }
+{
+    let router: http.Router = http.compile_stream_app()?
+    let listener: std.os.Fd = http.listen(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let r: http.Reactor = http.Reactor.open(http.Config {}, listener.borrow().raw_fd(), 1024u64)?
+    let t: http.SocketTransport = http.SocketTransport { listener: listener.borrow() }
+    defer r.close_sockets(t)
+    let dates: http.DateCache = http.DateCache.new()
+    let conns: Vec<WsConn> = []
+    let metas: Vec<WsMeta> = []
+    let last: i64 = sql.scalar<i64>("SELECT coalesce(max(id), 0) FROM _realtime_changes", [])?
+    let next_sub: i64 = 1
+    while true {
+        let ms: u64 = std.sys.Clock.now() / 1_000_000
+        let cap: u64 = if conns.len() > 0 { 25u64 } else { 250u64 }
+        r.wait_until(ms, .Some(cap))?
+        let now: http.Now = dates.now()
+        r.dispatch_stream_service_sockets(t, router, now)?
+
+        let got: Vec<WsMeta> = std.sync.Shared.with_mutex(inbox, |mut st: RtInbox| -> Vec<WsMeta> { std.mem.take(mut st.metas) })
+        for m in move got {
+            metas.push(m)
+        }
+        let fresh: Vec<http.DetachedConn> = std.sync.Shared.with_mutex(inbox, |mut st: RtInbox| -> Vec<http.DetachedConn> { std.mem.take(mut st.fresh) })
+        for d in move fresh {
+            let id: http.ConnId = d.id()
+            let v2: bool = true
+            let caller: Caller = Caller { role: "anon", uid: "" }
+            let kept: Vec<WsMeta> = []
+            for m in move metas {
+                if m.slot == id.slot && m.gen == id.gen {
+                    v2 = m.v2
+                    caller = Caller { role: m.role.clone(), uid: m.uid.clone() }
+                } else {
+                    kept.push(m)
+                }
+            }
+            metas = kept
+            match http.DetachedConn.into_fd(move d) {
+                .Ok((fd, buf)) => {
+                    let _ = try std.sys.Net.set_nonblocking(fd, true)
+                    let subs: Vec<Sub> = []
+                    conns.push(WsConn { fd: move fd, rx: move buf, v2, caller, subs, dead: false })
+                },
+                .Err(back) => http.DetachedConn.close(move back),
+            }
+        }
+
+        for i in 0..conns.len() {
+            pump(mut conns[i], keys, mut next_sub)?
+        }
+
+        let changes: Vec<ChangeRow> = sql.query_as<ChangeRow>("SELECT id, tbl, op, new_row, old_row, at FROM _realtime_changes WHERE id > ? ORDER BY id LIMIT 500", [sql.int(last)])?
+        for ch in changes {
+            last = ch.id
+            if conns.len() > 0 {
+                broadcast(mut conns, ch, rules)?
+            }
+        }
+        if changes.len() > 0 {
+            let _ = sql.exec("DELETE FROM _realtime_changes WHERE id <= ?", [sql.int(last)])?
+        }
+
+        let i: u64 = conns.len()
+        while i > 0 {
+            i -= 1
+            if conns[i].dead {
+                let c: WsConn = conns.swap_remove(i) catch {
+                    _ => break,
+                }
+                let WsConn { fd, rx: _, v2: _, caller: _, subs: _, dead: _ } = move c
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+    }
+}
+
+/// The HTTP side of realtime: answers every REST and auth request through the [[Service]] app,
+/// and upgrades `/realtime/v1/websocket` to a WebSocket when the api key is valid.
+pub layer Realtime(router: http.Router, keys: Keys, inbox: std.sync.Shared<std.sync.Mutex<RtInbox>>): http.StreamApp needs { http.App, crypto.Crypto, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rts: Vec<http.Endpoint> = routes()
+        for i in 0..rts.len() {
+            b.add_endpoint(rts[i], i.to_u32())?
+        }
+        b.add_stream(.Get, "/realtime/v1/websocket", WS_ROUTE)?
+    }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        http.HeadVerdict.for_head(req.head)
+    }
+
+    fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        if req.route_id() != WS_ROUTE || http.unmatched_response(req) is .Some(_) {
+            let _ = http.response_service(router, mut req, date, mut tx)
+            return .Respond
+        }
+        let q: str = std.bytes.to_str(req.query()) ?? ""
+        let pairs: Vec<(str, str)> = http.Form.parse(q)
+        let apikey: str = http.Form.get_cloned(pairs, "apikey") ?? (req.header("apikey") ?? "")
+        let vsn: str = http.Form.get_cloned(pairs, "vsn") ?? "1.0.0"
+        let .Some(who) = caller_of_token(keys, apikey) else {
+            http.write_response(mut tx, json_response(401, "{\"message\":\"Invalid API key\"}"), date, true, .Full)
+            return .Respond
+        }
+        let key: str = req.header("Sec-WebSocket-Key") ?? ""
+        if !http.write_websocket_upgrade(mut tx, key, "", date) {
+            http.write_response(mut tx, json_response(400, "{\"message\":\"Bad WebSocket upgrade\"}"), date, true, .Full)
+            return .Respond
+        }
+        let meta: WsMeta = WsMeta { slot: id.slot, gen: id.gen, v2: vsn == "2.0.0", role: who.role.clone(), uid: who.uid.clone() }
+        std.sync.Shared.with_mutex(inbox, |mut st: RtInbox| { st.metas.push(move meta) })
+        let _ = close
+        .UpgradeDetach
+    }
+
+    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
+
+    fn on_upgrade_detach(move detached: http.DetachedConn) {
+        std.sync.Shared.with_mutex(inbox, |mut st: RtInbox| { st.fresh.push(move detached) })
+    }
+}

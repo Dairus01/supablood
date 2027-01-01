@@ -37,11 +37,14 @@ pub fn main() -> u8 {
                 provide { sql.sqlite.Open("supablood.db", .{}) } {
                     sql.exec_script(AUTH_SCHEMA)?
                     run_schema_file()?
+                    sql.exec_script(RT_SCHEMA)?
+                    install_triggers()?
                     let keys: Keys = load_keys()?
                     let rules: Vec<Rule> = load_rules()?
                     let port: u16 = port_of()
                     std.sys.Stdio.eprintln("supablood $VERSION")
                     std.sys.Stdio.eprintln("API URL: http://127.0.0.1:$port")
+                    std.sys.Stdio.eprintln("realtime: ws://127.0.0.1:$port/realtime/v1/websocket")
                     std.sys.Stdio.eprintln("anon key: ${keys.anon}")
                     std.sys.Stdio.eprintln("service_role key: ${keys.service}")
                     if rules.len() == 0 {
@@ -49,9 +52,16 @@ pub fn main() -> u8 {
                     } else {
                         std.sys.Stdio.eprintln("row level security: ${rules.len()} rules from policies.toml")
                     }
+                    let rt_keys: Keys = Keys { secret: keys.secret.clone(), anon: keys.anon.clone(), service: keys.service.clone() }
+                    let rt_rules: Vec<Rule> = load_rules()?
+                    let inbox = std.sync.Shared.new_mutex(RtInbox {})
+                    defer std.sync.Shared.release_mutex(move inbox)
                     provide { Service(move keys, move rules) } {
                         try {
-                            http.serve(port)?
+                            let app_router: http.Router = http.compile_app()?
+                            provide { Realtime(app_router, rt_keys, inbox) } {
+                                serve_realtime(port, rt_keys, rt_rules, inbox)?
+                            }
                             0u8
                         } catch {
                             std.sys.IoError { .. } => {
