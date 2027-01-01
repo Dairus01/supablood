@@ -1,0 +1,10 @@
+supablood.db
+supablood.db-*
+storage/
+node_modules/
+.blood/
+target/
+build/
+dist/
+*.log
+.env

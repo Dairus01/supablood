@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Supablood todo demo</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 480px; margin: 40px auto; padding: 0 16px; }
+    input, button { font: inherit; padding: 6px 10px; }
+    li { margin: 6px 0; }
+    .muted { color: #888; }
+  </style>
+</head>
+<body>
+  <h1>🩸 Todos</h1>
+  <p class="muted">A normal supabase-js app. Only SUPABASE_URL and SUPABASE_KEY point at Supablood.</p>
+
+  <section id="login">
+    <input id="email" type="email" placeholder="email">
+    <input id="password" type="password" placeholder="password">
+    <button id="signup">Sign up</button>
+    <button id="signin">Log in</button>
+  </section>
+
+  <section id="app" hidden>
+    <form id="add"><input id="title" placeholder="New todo"> <button>Add</button></form>
+    <ul id="list"></ul>
+    <button id="signout">Log out</button>
+  </section>
+
+  <script type="module">
+    import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+
+    // The one line that changes: point at Supablood instead of supabase.co
+    const SUPABASE_URL = "http://localhost:54321";
+    const SUPABASE_KEY = "paste the anon key Supablood prints";
+
+    const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+    const $ = (id) => document.getElementById(id);
+
+    async function render() {
+      const { data: { user } } = await supabase.auth.getUser();
+      $("login").hidden = !!user;
+      $("app").hidden = !user;
+      if (!user) return;
+      const { data } = await supabase.from("todos").select("*").order("id");
+      $("list").innerHTML = "";
+      for (const t of data ?? []) {
+        const li = document.createElement("li");
+        li.textContent = t.title;
+        li.onclick = async () => { await supabase.from("todos").delete().eq("id", t.id); render(); };
+        $("list").append(li);
+      }
+    }
+
+    $("signup").onclick = async () => { await supabase.auth.signUp({ email: $("email").value, password: $("password").value }); render(); };
+    $("signin").onclick = async () => { await supabase.auth.signInWithPassword({ email: $("email").value, password: $("password").value }); render(); };
+    $("signout").onclick = async () => { await supabase.auth.signOut(); render(); };
+    $("add").onsubmit = async (e) => {
+      e.preventDefault();
+      const { data: { user } } = await supabase.auth.getUser();
+      await supabase.from("todos").insert({ title: $("title").value, user_id: user.id });
+      $("title").value = "";
+      render();
+    };
+
+    supabase.channel("todos").on("postgres_changes", { event: "*", schema: "public", table: "todos" }, render).subscribe();
+    render();
+  </script>
+</body>
+</html>

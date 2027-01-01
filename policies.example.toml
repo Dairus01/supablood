@@ -1,0 +1,11 @@
+# Row level security for Supablood.
+# Copy this file to policies.toml. Each table lists who may do what.
+# auth.uid() is the id of the logged in user from their JWT.
+
+[todos]
+select = "user_id = auth.uid()"
+insert = "user_id = auth.uid()"
+update = "user_id = auth.uid()"
+delete = "user_id = auth.uid()"
+
+# A table with no entry here is readable and writable only with the service_role key.
