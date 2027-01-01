@@ -2,7 +2,7 @@
 
 Status of each supabase-js v2 call against Supablood. A call is marked works only when `tests/compat` passes for it in CI.
 
-Known gaps in calls that work: `select` takes plain column names only (no embedded tables or renames), `.not()` is parsed but not yet covered by the supabase-js tests, and there is no row level security yet.
+Known gaps in calls that work: `select` takes plain column names only (no embedded tables or renames), `.not()` is parsed but not yet covered by the supabase-js tests.
 
 | Area | Call | Status |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ Known gaps in calls that work: `select` takes plain column names only (no embedd
 | Database | `.insert() .update() .upsert() .delete()` | works |
 | Database | `.single() .maybeSingle()` | works |
 | Database | `.rpc()` | not planned |
+| Security | row level security from `policies.toml` | works |
 | Auth | `auth.signUp()` | works |
 | Auth | `auth.signInWithPassword()` | works |
 | Auth | `auth.refreshSession()` | works |

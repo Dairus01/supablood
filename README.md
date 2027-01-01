@@ -9,7 +9,7 @@ Keep `supabase-js`. Change 1 line. Written in [Blood](https://blood-lang.org).
 </div>
 
 > [!WARNING]
-> **Early work in progress.** REST and email login work today and are tested with the real `supabase-js` on every push. Row level security is not built yet, so anyone with the anon key can read and write every table. Blood itself is pre alpha and its crypto is not audited. Do not use this for real user data.
+> **Early work in progress.** REST, email login and row level security work today and are tested with the real `supabase-js` on every push. Realtime and storage are not built yet. Blood itself is pre alpha and its crypto is not audited. Do not use this for real user data.
 
 ## The idea
 
@@ -30,14 +30,38 @@ curl -fsSL https://raw.githubusercontent.com/Dairus01/supablood/main/install.sh 
 ./supablood
 ```
 
-On first start it creates `supablood.db`, runs `schema.sql` if one is in the folder, then prints the URL, an `anon` key and a `service_role` key. Create your tables in `schema.sql` (see [examples/schema.sql](examples/schema.sql)).
+On first start it creates `supablood.db`, runs `schema.sql` if one is in the folder, then prints the URL, an `anon` key and a `service_role` key. Create your tables in `schema.sql` (see [examples/schema.sql](examples/schema.sql)) and your access rules in `policies.toml` (see below).
+
+## Row level security
+
+Rules live in `policies.toml`, next to `supablood.db`. Each rule is a SQL expression, and `auth.uid()` is the logged in user's id:
+
+```toml
+# Each user sees and changes only their own todos.
+[todos]
+select = "user_id = auth.uid()"
+insert = "user_id = auth.uid()"
+update = "user_id = auth.uid()"
+delete = "user_id = auth.uid()"
+
+# Anyone can read notes, only logged in users can write them.
+[notes]
+select = "true"
+insert = "auth.role() = 'authenticated'"
+```
+
+- A table or action with no rule is denied, like a Supabase table with row level security on and no policy.
+- `all` covers every action that has no rule of its own.
+- An insert or update that would leave a row breaking the rule fails with error `42501`, and an upsert cannot overwrite a row the caller may not update.
+- The `service_role` key skips every rule. Keep it on your server.
+- Columns left out of an insert count as NULL when the rule is checked, so send the owner column yourself (for example `user_id`).
 
 ## What is being built
 
 - [x] REST, PostgREST style: `select`, `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`, `ilike`, `in`, `is`, `not`, `order`, `limit`, `offset`, `range`, `single`, `maybeSingle`, `count: 'exact'`, insert one or many, update, delete, upsert
 - [x] Auth, GoTrue style: sign up, password login, refresh token, get user, log out, with JWTs shaped like Supabase's and Argon2id password hashes
 - [x] `anon` and `service_role` keys
-- [ ] Simple row level security from `policies.toml`, using `auth.uid()`
+- [x] Row level security from `policies.toml`, using `auth.uid()` and `auth.role()`
 - [ ] Realtime: `postgres_changes` over WebSocket
 - [ ] Storage: upload, download, list and delete files in buckets
 - [ ] A small dashboard to browse tables and users
@@ -50,7 +74,7 @@ Postgres wire protocol, SQL functions and RPC, edge functions, sending email, OA
 
 ## Size
 
-The Linux x86-64 binary built by CI is about 5.5 MB, and that is the whole server: HTTP, SQLite, JWTs and password hashing, with nothing else to install.
+The Linux x86-64 binary built by CI is about 5.5 MB, and that is the whole server: HTTP, SQLite, JWTs, password hashing and row level security, with nothing else to install.
 
 ## Benchmarks
 
@@ -68,6 +92,7 @@ blood pkg lock
 blood test
 blood build -o supablood
 cp examples/schema.sql schema.sql
+cp examples/policies.toml policies.toml
 ./supablood
 ```
 
@@ -75,7 +100,7 @@ Then run the supabase-js tests against it:
 
 ```sh
 cd tests/compat && npm install
-SUPABLOOD_ANON_KEY=<the anon key it printed> npm test
+SUPABLOOD_ANON_KEY=<the anon key it printed> SUPABLOOD_SERVICE_KEY=<the service_role key it printed> npm test
 ```
 
 ## Not affiliated with Supabase
