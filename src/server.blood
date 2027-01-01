@@ -30,7 +30,7 @@ pub fn routes() -> Vec<http.Endpoint> {
         http.route(.Options, "/auth/v1/user"),
         http.route(.Options, "/auth/v1/logout"),
     ]
-    for e in storage_routes() {
+    for e in move storage_routes() {
         out.push(e)
     }
     out

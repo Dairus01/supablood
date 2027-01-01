@@ -271,12 +271,12 @@ pub fn parse_multipart(body: [u8], boundary: str) -> Option<Upload> {
         }
         let disp: str = header_value(head, "content-disposition") ?? ""
         let ctype: str = header_value(head, "content-type") ?? ""
-        if disp.find("filename=") is .Ok(_) || ctype.len() > 0 {
+        if (try disp.find("filename=")) is .Ok(_) || ctype.len() > 0 {
             if file is .None {
                 let kind: str = if ctype.len() == 0 { "application/octet-stream" } else { ctype.clone() }
                 file = .Some(Upload { data: body[data_at..data_end].to_vec(), content_type: kind, cache_control: "" })
             }
-        } else if disp.find("name=\"cacheControl\"") is .Ok(_) {
+        } else if (try disp.find("name=\"cacheControl\"")) is .Ok(_) {
             cache = std.bytes.to_str(body[data_at..data_end]) ?? "3600"
         }
         pos = data_end + next_delim.len()
