@@ -1,0 +1,10 @@
+set -x
+blood pkg add sql --dry-run
+blood pkg add sql.sqlite --dry-run
+blood pkg add http --dry-run
+blood pkg add http.server --dry-run
+blood pkg add jwt --dry-run
+blood pkg add crypto --dry-run
+blood pkg info http.server
+blood pkg info sql.sqlite
+blood guide http | head -200

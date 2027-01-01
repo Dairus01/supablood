@@ -1,0 +1,6 @@
+/// Supablood: the Supabase HTTP APIs in one small program.
+Package {
+    name: "supablood"
+    version: "0.1.0"
+    entry: "supablood.main"
+}

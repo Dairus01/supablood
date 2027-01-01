@@ -1,0 +1,61 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Blood version
+        run: blood --version
+
+      - name: Probe packages
+        if: hashFiles('.ci-probe') != ''
+        run: sh .ci-probe 2>&1 | tee probe.log
+        continue-on-error: true
+
+      - name: Check
+        run: blood check 2>&1 | tee check.log
+
+      - name: Unit tests
+        run: blood test 2>&1 | tee test.log
+
+      - name: Build
+        run: blood build -o supablood 2>&1 | tee build.log && ls -lh supablood
+
+      - name: Start Supablood
+        run: |
+          cp examples/schema.sql schema.sql
+          ./supablood > server.log 2>&1 &
+          for i in $(seq 1 100); do
+            if curl -fsS http://127.0.0.1:54321/rest/v1/ >/dev/null 2>&1; then break; fi
+            sleep 0.2
+          done
+          cat server.log
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: supabase-js compat tests
+        working-directory: tests/compat
+        run: |
+          npm install --no-audit --no-fund
+          export SUPABLOOD_ANON_KEY=$(grep -o 'anon key: .*' ../../server.log | sed 's/anon key: //')
+          npm test
+
+      - name: Server log
+        if: always()
+        run: cat server.log || true
