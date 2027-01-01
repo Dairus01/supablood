@@ -38,6 +38,7 @@ pub fn main() -> u8 {
                     sql.exec_script(AUTH_SCHEMA)?
                     run_schema_file()?
                     sql.exec_script(RT_SCHEMA)?
+                    sql.exec_script(STORAGE_SCHEMA)?
                     install_triggers()?
                     let keys: Keys = load_keys()?
                     let rules: Vec<Rule> = load_rules()?
@@ -45,6 +46,7 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("supablood $VERSION")
                     std.sys.Stdio.eprintln("API URL: http://127.0.0.1:$port")
                     std.sys.Stdio.eprintln("realtime: ws://127.0.0.1:$port/realtime/v1/websocket")
+                    std.sys.Stdio.eprintln("storage: http://127.0.0.1:$port/storage/v1")
                     std.sys.Stdio.eprintln("anon key: ${keys.anon}")
                     std.sys.Stdio.eprintln("service_role key: ${keys.service}")
                     if rules.len() == 0 {

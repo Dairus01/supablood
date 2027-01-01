@@ -1,0 +1,609 @@
+/// Storage: buckets and files, shaped like the Supabase Storage API that supabase-js calls.
+/// Files live as blobs inside supablood.db, so the whole backend stays one file. Access to
+/// files follows the `[storage_objects]` rules in policies.toml, with the columns `id`,
+/// `bucket_id`, `name` and `owner`.
+namespace supablood
+
+pub const STORAGE_SCHEMA: str = "CREATE TABLE IF NOT EXISTS _storage_buckets (id TEXT PRIMARY KEY, name TEXT NOT NULL, owner TEXT, public INTEGER NOT NULL DEFAULT 0, file_size_limit INTEGER, allowed_mime_types TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))); CREATE TABLE IF NOT EXISTS _storage_objects (id TEXT PRIMARY KEY, bucket TEXT NOT NULL REFERENCES _storage_buckets(id), name TEXT NOT NULL, owner TEXT, content_type TEXT NOT NULL, cache_control TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), UNIQUE (bucket, name));"
+
+/// The first storage route id in [[routes]].
+pub const STORAGE_FIRST: u32 = 16
+
+/// The route id of `GET /storage/v1/object/public/{bucket}/*path`, which needs no api key.
+pub const STORAGE_PUBLIC: u32 = 23
+
+pub const BUCKET_JSON: str = "json_object('id', id, 'name', name, 'owner', coalesce(owner, ''), 'public', json(CASE WHEN public THEN 'true' ELSE 'false' END), 'file_size_limit', file_size_limit, 'allowed_mime_types', json(allowed_mime_types), 'type', 'STANDARD', 'created_at', created_at, 'updated_at', updated_at)"
+
+pub fn storage_routes() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/storage/v1/bucket"),
+        http.post_route("/storage/v1/bucket"),
+        http.get_route("/storage/v1/bucket/{id}"),
+        http.put_route("/storage/v1/bucket/{id}"),
+        http.delete_route("/storage/v1/bucket/{id}"),
+        http.post_route("/storage/v1/bucket/{id}/empty"),
+        http.post_route("/storage/v1/object/list/{bucket}"),
+        http.get_route("/storage/v1/object/public/{bucket}/*path"),
+        http.get_route("/storage/v1/object/authenticated/{bucket}/*path"),
+        http.post_route("/storage/v1/object/{bucket}/*path"),
+        http.put_route("/storage/v1/object/{bucket}/*path"),
+        http.get_route("/storage/v1/object/{bucket}/*path"),
+        http.delete_route("/storage/v1/object/{bucket}"),
+        http.route(.Options, "/storage/v1/*rest"),
+    ]
+}
+
+@derive(sql.Row)
+pub struct BucketRow {
+    pub id: str
+    pub public: i64
+    pub file_size_limit: Option<i64>
+    pub allowed_mime_types: Option<str>
+}
+
+@derive(sql.Row)
+pub struct BucketBody {
+    pub id: Option<str>
+    pub name: Option<str>
+    pub is_public: i64
+    pub size_limit: Option<str>
+    pub mimes: Option<str>
+}
+
+@derive(sql.Row)
+pub struct OwnerRow {
+    pub id: str
+    pub owner: Option<str>
+}
+
+@derive(sql.Row)
+pub struct FileRow {
+    pub id: str
+    pub owner: Option<str>
+    pub content_type: str
+    pub cache_control: str
+    pub updated_at: str
+    pub data: Vec<u8>
+}
+
+@derive(sql.Row)
+pub struct ListBody {
+    pub prefix: str
+    pub lim: i64
+    pub off: i64
+    pub sort_col: str
+    pub sort_dir: str
+    pub search: str
+}
+
+pub struct Upload {
+    pub data: Vec<u8>
+    pub content_type: str
+    pub cache_control: str
+}
+
+/// A Storage API style error body.
+pub fn st_error(status: u16, error: str, message: str) -> http.Response {
+    json_response(status, "{\"statusCode\":${std.json.encode("$status")},\"error\":${std.json.encode(error)},\"message\":${std.json.encode(message)}}")
+}
+
+pub fn st_denied() -> http.Response {
+    st_error(403, "Unauthorized", "new row violates row-level security policy")
+}
+
+pub fn st_not_found() -> http.Response {
+    st_error(404, "not_found", "Object not found")
+}
+
+pub fn valid_bucket_id(s: str) -> bool {
+    if s.len() == 0 || s.len() > 63 {
+        return false
+    }
+    for b in std.bytes.of_str(s) {
+        let ok: bool = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some(b - 48u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some(b - 87u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some(b - 55u8)
+    }
+    .None
+}
+
+/// Undoes URL percent encoding, as in `my%20file.txt`.
+pub fn pct_decode(s: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 37u8 && i + 2 < raw.len() {
+            if hex_val(raw[i + 1]) is .Some(hi) {
+                if hex_val(raw[i + 2]) is .Some(lo) {
+                    out.push(hi * 16u8 + lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(b)
+        i += 1
+    }
+    std.bytes.to_str(out) ?? s.clone()
+}
+
+/// Cleans an object path the way supabase-js does, and refuses paths that climb out.
+pub fn clean_object_name(raw: str) -> Option<str> {
+    let decoded: str = pct_decode(raw)
+    let parts: Vec<str> = []
+    for p in decoded.split("/") {
+        if p.len() == 0 {
+            continue
+        }
+        if p == "." || p == ".." {
+            return .None
+        }
+        parts.push(p.clone())
+    }
+    if parts.len() == 0 {
+        return .None
+    }
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push("/")
+        }
+        out.push(parts[i])
+    }
+    if out.len() > 1024 {
+        return .None
+    }
+    .Some(out)
+}
+
+/// `1024`, `"10MB"` or `"5 KB"` as a number of bytes.
+pub fn parse_size(raw: str) -> Option<i64> {
+    let t: str = std.text.ascii_lower_str(raw.trim())
+    let mult: u64 = 1
+    let digits: str = t.clone()
+    if t.ends_with("gb") {
+        mult = 1073741824
+        digits = t[0..t.len() - 2].trim().clone()
+    } else if t.ends_with("mb") {
+        mult = 1048576
+        digits = t[0..t.len() - 2].trim().clone()
+    } else if t.ends_with("kb") {
+        mult = 1024
+        digits = t[0..t.len() - 2].trim().clone()
+    } else if t.ends_with("b") {
+        digits = t[0..t.len() - 1].trim().clone()
+    }
+    let n: u64 = std.num.parse_u64(digits) ?? 0
+    if n == 0 {
+        return .None
+    }
+    .Some((n * mult).to_i64())
+}
+
+priv fn find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len() == 0 || hay.len() < needle.len() {
+        return .None
+    }
+    let first: u8 = needle[0]
+    let last: u64 = hay.len() - needle.len()
+    let i: u64 = from
+    while i <= last {
+        if hay[i] == first && std.bytes.eq(hay[i..i + needle.len()], needle) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The boundary from `multipart/form-data; boundary=...`.
+pub fn boundary_of(content_type: str) -> Option<str> {
+    let at: u64 = content_type.find("boundary=") catch {
+        _ => return .None,
+    }
+    let rest: str = content_type[at + 9..content_type.len()].clone()
+    let end: u64 = rest.find(";") ?? rest.len()
+    let b: str = rest[0..end].trim().clone()
+    if b.starts_with("\"") && b.ends_with("\"") && b.len() >= 2 {
+        return .Some(b[1..b.len() - 1].clone())
+    }
+    if b.len() == 0 {
+        return .None
+    }
+    .Some(b)
+}
+
+priv fn header_value(head: str, name: str) -> Option<str> {
+    for line in head.lines() {
+        let l: str = line.trim()
+        let colon: u64 = l.find(":") catch {
+            _ => continue,
+        }
+        let key: str = std.text.ascii_lower_str(l[0..colon].trim())
+        if key == name {
+            return .Some(l[colon + 1..l.len()].trim().clone())
+        }
+    }
+    .None
+}
+
+/// Reads the file part, its content type and the `cacheControl` field of a form upload.
+pub fn parse_multipart(body: [u8], boundary: str) -> Option<Upload> {
+    let delim: Vec<u8> = std.bytes.of_str("--$boundary")
+    let next_delim: Vec<u8> = std.bytes.of_str("\r\n--$boundary")
+    let blank: Vec<u8> = std.bytes.of_str("\r\n\r\n")
+    let .Some(start) = find_bytes(body, delim, 0) else {
+        return .None
+    }
+    let pos: u64 = start + delim.len()
+    let file: Option<Upload> = .None
+    let cache: str = "3600"
+    let guard: u64 = 0
+    while guard < 64 {
+        guard += 1
+        if pos + 2 <= body.len() && body[pos] == 45u8 && body[pos + 1] == 45u8 {
+            break
+        }
+        let head_at: u64 = pos + 2
+        let .Some(head_end) = find_bytes(body, blank, head_at) else {
+            return .None
+        }
+        let head: str = std.bytes.to_str(body[head_at..head_end]) ?? ""
+        let data_at: u64 = head_end + 4
+        let .Some(data_end) = find_bytes(body, next_delim, data_at) else {
+            return .None
+        }
+        let disp: str = header_value(head, "content-disposition") ?? ""
+        let ctype: str = header_value(head, "content-type") ?? ""
+        if disp.find("filename=") is .Ok(_) || ctype.len() > 0 {
+            if file is .None {
+                let kind: str = if ctype.len() == 0 { "application/octet-stream" } else { ctype.clone() }
+                file = .Some(Upload { data: body[data_at..data_end].to_vec(), content_type: kind, cache_control: "" })
+            }
+        } else if disp.find("name=\"cacheControl\"") is .Ok(_) {
+            cache = std.bytes.to_str(body[data_at..data_end]) ?? "3600"
+        }
+        pos = data_end + next_delim.len()
+    }
+    match file {
+        .Some(f) => .Some(Upload { data: f.data, content_type: f.content_type, cache_control: "max-age=$cache" }),
+        .None => .None,
+    }
+}
+
+/// Whether `caller` may do `op` on the file described by the other arguments.
+pub fn obj_allowed(rules: [Rule], caller: Caller, op: str, id: str, bucket: str, name: str, owner: Option<str>) -> bool needs { sql.Db } fails { sql.Error } {
+    let guard: str = guard_for(rules, "storage_objects", op, caller)
+    if guard.len() == 0 {
+        return true
+    }
+    if guard == "0" {
+        return false
+    }
+    let owner_val: sql.Val = match owner {
+        .Some(o) => sql.text(o),
+        .None => sql.null(),
+    }
+    let n: i64 = sql.scalar<i64>("SELECT count(*) FROM (SELECT ? AS id, ? AS bucket_id, ? AS name, ? AS owner) AS storage_objects WHERE ($guard)", [sql.text(id), sql.text(bucket), sql.text(name), owner_val])?
+    n > 0
+}
+
+pub fn bucket_row(id: str) -> Option<BucketRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<BucketRow>("SELECT id, public, file_size_limit, allowed_mime_types FROM _storage_buckets WHERE id = ?", [sql.text(id)])?
+}
+
+pub fn is_service(caller: Caller) -> bool {
+    caller.role == "service_role"
+}
+
+pub fn owner_of(caller: Caller) -> Option<str> {
+    if caller.uid.len() == 0 || is_service(caller) {
+        .None
+    } else {
+        .Some(caller.uid.clone())
+    }
+}
+
+pub fn read_bucket_body(body: str) -> Option<BucketBody> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<BucketBody>("SELECT CAST(json_extract(b, '$.id') AS TEXT) AS id, CAST(json_extract(b, '$.name') AS TEXT) AS name, CASE WHEN json_extract(b, '$.public') THEN 1 ELSE 0 END AS is_public, CAST(json_extract(b, '$.file_size_limit') AS TEXT) AS size_limit, CASE WHEN json_type(b, '$.allowed_mime_types') = 'array' THEN json(json_extract(b, '$.allowed_mime_types')) ELSE NULL END AS mimes FROM (SELECT ? AS b) WHERE json_valid(b)", [sql.text(body)])?
+}
+
+pub fn opt_text(v: Option<str>) -> sql.Val {
+    match v {
+        .Some(s) => sql.text(s),
+        .None => sql.null(),
+    }
+}
+
+pub fn size_val(raw: Option<str>) -> sql.Val {
+    match raw {
+        .Some(s) => {
+            match parse_size(s) {
+                .Some(n) => sql.int(n),
+                .None => sql.null(),
+            }
+        },
+        .None => sql.null(),
+    }
+}
+
+pub fn handle_buckets(req: http.Request, caller: Caller, route: u32) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let where_seen: str = if is_service(caller) { "1" } else { "public = 1" }
+    match route {
+        16 => {
+            let rows: Vec<JRow> = sql.query_as<JRow>("SELECT $BUCKET_JSON AS j FROM _storage_buckets WHERE $where_seen ORDER BY id", [])?
+            let items: Vec<str> = []
+            for r in move rows {
+                items.push(r.j)
+            }
+            return json_response(200, json_array(items))
+        }
+        18 => {
+            let id: str = req.param(0) ?? ""
+            let row: Option<JRow> = sql.query_opt<JRow>("SELECT $BUCKET_JSON AS j FROM _storage_buckets WHERE id = ? AND $where_seen", [sql.text(id)])?
+            return match row {
+                .Some(r) => json_response(200, r.j),
+                .None => st_error(404, "Bucket not found", "Bucket not found"),
+            }
+        }
+        _ => (),
+    }
+    if !is_service(caller) {
+        return st_denied()
+    }
+    let text: str = std.bytes.to_str(req.body_bytes()) ?? "{}"
+    let body_text: str = if text.trim().len() == 0 { "{}" } else { text.clone() }
+    match route {
+        17 => {
+            let .Some(b) = read_bucket_body(body_text)? else {
+                return st_error(400, "invalid_json", "The body is not valid JSON")
+            }
+            let id: str = b.id ?? (b.name ?? "")
+            if !valid_bucket_id(id) {
+                return st_error(400, "Invalid Input", "The bucket name is invalid")
+            }
+            if bucket_row(id)? is .Some(_) {
+                return st_error(409, "Duplicate", "The resource already exists")
+            }
+            let _ = sql.exec("INSERT INTO _storage_buckets (id, name, public, file_size_limit, allowed_mime_types) VALUES (?, ?, ?, ?, ?)", [sql.text(id), sql.text(id), sql.int(b.is_public), size_val(b.size_limit), opt_text(b.mimes)])?
+            json_response(200, "{\"name\":${std.json.encode(id)}}")
+        }
+        19 => {
+            let id: str = req.param(0) ?? ""
+            if bucket_row(id)? is .None {
+                return st_error(404, "Bucket not found", "Bucket not found")
+            }
+            let .Some(b) = read_bucket_body(body_text)? else {
+                return st_error(400, "invalid_json", "The body is not valid JSON")
+            }
+            let _ = sql.exec("UPDATE _storage_buckets SET public = ?, file_size_limit = ?, allowed_mime_types = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?", [sql.int(b.is_public), size_val(b.size_limit), opt_text(b.mimes), sql.text(id)])?
+            json_response(200, "{\"message\":\"Successfully updated\"}")
+        }
+        20 => {
+            let id: str = req.param(0) ?? ""
+            if bucket_row(id)? is .None {
+                return st_error(404, "Bucket not found", "Bucket not found")
+            }
+            let n: i64 = sql.scalar<i64>("SELECT count(*) FROM _storage_objects WHERE bucket = ?", [sql.text(id)])?
+            if n > 0 {
+                return st_error(409, "InvalidRequest", "The bucket you tried to delete is not empty")
+            }
+            let _ = sql.exec("DELETE FROM _storage_buckets WHERE id = ?", [sql.text(id)])?
+            json_response(200, "{\"message\":\"Successfully deleted\"}")
+        }
+        21 => {
+            let id: str = req.param(0) ?? ""
+            if bucket_row(id)? is .None {
+                return st_error(404, "Bucket not found", "Bucket not found")
+            }
+            let _ = sql.exec("DELETE FROM _storage_objects WHERE bucket = ?", [sql.text(id)])?
+            json_response(200, "{\"message\":\"Successfully emptied\"}")
+        }
+        _ => st_error(404, "not_found", "Not found"),
+    }
+}
+
+/// Whether `content_type` is one of the bucket's allowed types (`image/*` style allowed).
+pub fn mime_ok(mimes: Option<str>, content_type: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(list) = mimes else {
+        return true
+    }
+    let n: i64 = sql.scalar<i64>("SELECT count(*) FROM json_each(?) WHERE value = ? OR (value LIKE '%/*' AND substr(?, 1, length(value) - 1) = substr(value, 1, length(value) - 1))", [sql.text(list), sql.text(content_type), sql.text(content_type)])?
+    n > 0
+}
+
+pub fn handle_upload(req: http.Request, caller: Caller, rules: [Rule], bucket: str, name: str, is_update: bool) -> http.Response
+    needs { sql.Db, std.sys.Random }
+    fails { sql.Error, Oops }
+{
+    let .Some(b) = bucket_row(bucket)? else {
+        return st_error(404, "Bucket not found", "Bucket not found")
+    }
+    let ct: str = req.header("content-type") ?? "application/octet-stream"
+    let up: Upload = if std.text.ascii_lower_str(ct).starts_with("multipart/form-data") {
+        let .Some(bd) = boundary_of(ct) else {
+            return st_error(400, "InvalidRequest", "The form has no boundary")
+        }
+        let .Some(u) = parse_multipart(req.body_bytes(), bd) else {
+            return st_error(400, "InvalidRequest", "The form has no file in it")
+        }
+        u
+    } else {
+        let cache: str = req.header("cache-control") ?? "max-age=3600"
+        Upload { data: req.body_bytes().to_vec(), content_type: ct.clone(), cache_control: cache }
+    }
+    let size: i64 = up.data.len().to_i64()
+    if b.file_size_limit is .Some(limit) {
+        if size > limit {
+            return st_error(413, "Payload too large", "The object exceeded the maximum allowed size")
+        }
+    }
+    if !mime_ok(b.allowed_mime_types, up.content_type)? {
+        return st_error(415, "invalid_mime_type", "mime type ${up.content_type} is not supported")
+    }
+    let upsert: bool = std.text.ascii_lower_str(req.header("x-upsert") ?? "false") == "true"
+    let existing: Option<OwnerRow> = sql.query_opt<OwnerRow>("SELECT id, owner FROM _storage_objects WHERE bucket = ? AND name = ?", [sql.text(bucket), sql.text(name)])?
+    let key: str = "$bucket/$name"
+    match existing {
+        .Some(row) => {
+            if !is_update && !upsert {
+                return st_error(409, "Duplicate", "The resource already exists")
+            }
+            if !obj_allowed(rules, caller, "update", row.id, bucket, name, row.owner)? {
+                return st_denied()
+            }
+            let _ = sql.exec("UPDATE _storage_objects SET content_type = ?, cache_control = ?, size = ?, data = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?", [sql.text(up.content_type), sql.text(up.cache_control), sql.int(size), sql.bytes(up.data), sql.text(row.id)])?
+            json_response(200, "{\"Id\":${std.json.encode(row.id)},\"Key\":${std.json.encode(key)}}")
+        }
+        .None => {
+            if is_update {
+                return st_not_found()
+            }
+            let id: str = new_uuid()?
+            let owner: Option<str> = owner_of(caller)
+            if !obj_allowed(rules, caller, "insert", id, bucket, name, owner)? {
+                return st_denied()
+            }
+            let _ = sql.exec("INSERT INTO _storage_objects (id, bucket, name, owner, content_type, cache_control, size, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [sql.text(id), sql.text(bucket), sql.text(name), opt_text(owner_of(caller)), sql.text(up.content_type), sql.text(up.cache_control), sql.int(size), sql.bytes(up.data)])?
+            json_response(200, "{\"Id\":${std.json.encode(id)},\"Key\":${std.json.encode(key)}}")
+        }
+    }
+}
+
+pub fn file_response(move f: FileRow) -> http.Response {
+    let ctype: str = f.content_type.clone()
+    let cache: str = f.cache_control.clone()
+    let etag: str = "\"${f.id}\""
+    let modified: str = f.updated_at.clone()
+    http.Response.bytes(200, move f.data)
+        .with_content_type(ctype)
+        .with_header("Cache-Control", cache)
+        .with_header("ETag", etag)
+        .with_header("Last-Modified", modified)
+}
+
+pub fn read_file(bucket: str, name: str) -> Option<FileRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<FileRow>("SELECT id, owner, content_type, cache_control, updated_at, data FROM _storage_objects WHERE bucket = ? AND name = ?", [sql.text(bucket), sql.text(name)])?
+}
+
+pub fn handle_download(caller: Caller, rules: [Rule], bucket: str, name: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(f) = read_file(bucket, name)? else {
+        return st_not_found()
+    }
+    if !obj_allowed(rules, caller, "select", f.id, bucket, name, f.owner)? {
+        return st_not_found()
+    }
+    file_response(move f)
+}
+
+/// `GET /storage/v1/object/public/...`: anyone may read a file in a public bucket.
+pub fn handle_public(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let bucket: str = req.param(0) ?? ""
+    let .Some(name) = clean_object_name(req.param(1) ?? "") else {
+        return st_not_found()
+    }
+    let .Some(b) = bucket_row(bucket)? else {
+        return st_error(400, "Bucket not found", "Bucket not found")
+    }
+    if b.public == 0 {
+        return st_error(400, "Bucket not found", "Bucket not found")
+    }
+    let .Some(f) = read_file(bucket, name)? else {
+        return st_not_found()
+    }
+    file_response(move f)
+}
+
+pub fn handle_list(req: http.Request, caller: Caller, rules: [Rule], bucket: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if bucket_row(bucket)? is .None {
+        return st_error(404, "Bucket not found", "Bucket not found")
+    }
+    let text: str = std.bytes.to_str(req.body_bytes()) ?? "{}"
+    let .Some(lb) = sql.query_opt<ListBody>("SELECT coalesce(CAST(json_extract(b, '$.prefix') AS TEXT), '') AS prefix, coalesce(CAST(json_extract(b, '$.limit') AS INTEGER), 100) AS lim, coalesce(CAST(json_extract(b, '$.offset') AS INTEGER), 0) AS off, coalesce(CAST(json_extract(b, '$.sortBy.column') AS TEXT), 'name') AS sort_col, coalesce(CAST(json_extract(b, '$.sortBy.order') AS TEXT), 'asc') AS sort_dir, coalesce(CAST(json_extract(b, '$.search') AS TEXT), '') AS search FROM (SELECT ? AS b) WHERE json_valid(b)", [sql.text(text)])? else {
+        return st_error(400, "invalid_json", "The body is not valid JSON")
+    }
+    let guard: str = guard_for(rules, "storage_objects", "select", caller)
+    if guard == "0" {
+        return json_response(200, "[]")
+    }
+    let w: str = if guard.len() == 0 { "1" } else { guard.clone() }
+    let prefix: str = match clean_object_name(lb.prefix) {
+        .Some(p) => "$p/",
+        .None => "",
+    }
+    let col: str = if lb.sort_col == "created_at" { "ca" } else if lb.sort_col == "updated_at" || lb.sort_col == "last_accessed_at" { "ua" } else { "name" }
+    let dir: str = if std.text.ascii_lower_str(lb.sort_dir) == "desc" { "DESC" } else { "ASC" }
+    let lim: i64 = if lb.lim <= 0 || lb.lim > 1000 { 100 } else { lb.lim }
+    let off: i64 = if lb.off < 0 { 0 } else { lb.off }
+    let search: str = lb.search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    let plen: i64 = prefix.len().to_i64()
+    let s: str = "WITH v AS (SELECT * FROM (SELECT id, bucket AS bucket_id, name, owner, content_type, cache_control, size, created_at, updated_at FROM _storage_objects WHERE bucket = ?) AS storage_objects WHERE ($w) AND substr(name, 1, ?) = ?), r AS (SELECT substr(name, ? + 1) AS rest, * FROM v) SELECT j FROM (SELECT n AS name, json_object('name', n, 'id', NULL, 'updated_at', NULL, 'created_at', NULL, 'last_accessed_at', NULL, 'metadata', NULL) AS j, NULL AS ca, NULL AS ua FROM (SELECT DISTINCT substr(rest, 1, instr(rest, '/') - 1) AS n FROM r WHERE instr(rest, '/') > 0) UNION ALL SELECT rest AS name, json_object('name', rest, 'id', id, 'updated_at', updated_at, 'created_at', created_at, 'last_accessed_at', updated_at, 'metadata', json_object('eTag', '\"' || id || '\"', 'size', size, 'mimetype', content_type, 'cacheControl', cache_control, 'lastModified', updated_at, 'contentLength', size, 'httpStatusCode', 200)) AS j, created_at AS ca, updated_at AS ua FROM r WHERE instr(rest, '/') = 0 AND rest <> '') WHERE name LIKE ? || '%' ESCAPE '\\' ORDER BY $col $dir, name ASC LIMIT ? OFFSET ?"
+    let rows: Vec<JRow> = sql.query_as<JRow>(s, [sql.text(bucket), sql.int(plen), sql.text(prefix), sql.int(plen), sql.text(search), sql.int(lim), sql.int(off)])?
+    let items: Vec<str> = []
+    for r in move rows {
+        items.push(r.j)
+    }
+    json_response(200, json_array(items))
+}
+
+pub fn handle_remove(req: http.Request, caller: Caller, rules: [Rule], bucket: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if bucket_row(bucket)? is .None {
+        return st_error(404, "Bucket not found", "Bucket not found")
+    }
+    let text: str = std.bytes.to_str(req.body_bytes()) ?? "{}"
+    let guard: str = guard_for(rules, "storage_objects", "delete", caller)
+    if guard == "0" {
+        return json_response(200, "[]")
+    }
+    let w: str = if guard.len() == 0 { "1" } else { guard.clone() }
+    let base: str = "FROM (SELECT id, bucket AS bucket_id, name, owner, size, content_type, created_at, updated_at FROM _storage_objects WHERE bucket = ? AND name IN (SELECT value FROM json_each(?, '$.prefixes'))) AS storage_objects WHERE ($w)"
+    let rows: Vec<JRow> = sql.query_as<JRow>("SELECT json_object('name', name, 'bucket_id', bucket_id, 'id', id, 'owner', owner, 'created_at', created_at, 'updated_at', updated_at, 'last_accessed_at', updated_at, 'metadata', json_object('size', size, 'mimetype', content_type)) AS j $base", [sql.text(bucket), sql.text(text)])?
+    let _ = sql.exec("DELETE FROM _storage_objects WHERE id IN (SELECT id $base)", [sql.text(bucket), sql.text(text)])?
+    let items: Vec<str> = []
+    for r in move rows {
+        items.push(r.j)
+    }
+    json_response(200, json_array(items))
+}
+
+/// Every storage route except the public download.
+pub fn handle_storage(req: http.Request, caller: Caller, rules: [Rule], route: u32) -> http.Response
+    needs { sql.Db, std.sys.Random }
+    fails { sql.Error, Oops }
+{
+    if route <= 21 {
+        return handle_buckets(req, caller, route)?
+    }
+    let bucket: str = req.param(0) ?? ""
+    if route == 22 {
+        return handle_list(req, caller, rules, bucket)?
+    }
+    if route == 28 {
+        return handle_remove(req, caller, rules, bucket)?
+    }
+    let .Some(name) = clean_object_name(req.param(1) ?? "") else {
+        return st_error(400, "InvalidKey", "The object name is not valid")
+    }
+    match route {
+        24 | 27 => handle_download(caller, rules, bucket, name)?,
+        25 => handle_upload(req, caller, rules, bucket, name, false)?,
+        26 => handle_upload(req, caller, rules, bucket, name, true)?,
+        _ => st_error(404, "not_found", "Not found"),
+    }
+}

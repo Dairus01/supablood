@@ -12,7 +12,7 @@ pub struct NameRow {
 }
 
 pub fn routes() -> Vec<http.Endpoint> {
-    [
+    let out: Vec<http.Endpoint> = [
         http.get_route("/"),
         http.get_route("/rest/v1/"),
         http.get_route("/rest/v1/{table}"),
@@ -30,6 +30,10 @@ pub fn routes() -> Vec<http.Endpoint> {
         http.route(.Options, "/auth/v1/user"),
         http.route(.Options, "/auth/v1/logout"),
     ]
+    for e in storage_routes() {
+        out.push(e)
+    }
+    out
 }
 
 pub fn json_response(status: u16, body: str) -> http.Response {
@@ -38,9 +42,9 @@ pub fn json_response(status: u16, body: str) -> http.Response {
 
 pub fn add_cors(move r: http.Response) -> http.Response {
     r.with_header("Access-Control-Allow-Origin", "*")
-        .with_header("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, DELETE, OPTIONS")
-        .with_header("Access-Control-Allow-Headers", "authorization, apikey, content-type, prefer, accept, accept-profile, content-profile, range, x-client-info, x-supabase-api-version")
-        .with_header("Access-Control-Expose-Headers", "Content-Range, Content-Location")
+        .with_header("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
+        .with_header("Access-Control-Allow-Headers", "authorization, apikey, content-type, prefer, accept, accept-profile, content-profile, range, x-client-info, x-supabase-api-version, x-upsert, cache-control, x-metadata, content-encoding")
+        .with_header("Access-Control-Expose-Headers", "Content-Range, Content-Location, Content-Type, Content-Length, ETag")
 }
 
 /// A PostgREST style error body.
@@ -339,14 +343,22 @@ pub layer Service(move keys: Keys, move rules: Vec<Rule>): http.App needs { sql.
         if route <= 1 {
             return add_cors(json_response(200, "{\"name\":\"supablood\",\"status\":\"ok\"}"))
         }
+        if route == STORAGE_PUBLIC {
+            let pub_ans: http.Response = handle_public(req) catch {
+                _ => rest_error(500, "XX000", "storage read failed"),
+            }
+            return add_cors(pub_ans)
+        }
         let .Some(caller) = caller_of(keys, req) else {
             return add_cors(json_response(401, "{\"message\":\"Invalid API key\",\"hint\":\"Double check your apikey header\"}"))
         }
         let ans: http.Response = try {
             if route <= 5 {
                 handle_rest(req, caller, rules)?
-            } else {
+            } else if route < STORAGE_FIRST {
                 handle_auth(keys, req, caller, route)?
+            } else {
+                handle_storage(req, caller, rules, route)?
             }
         } catch {
             Oops { message } => rest_error(500, "XX000", message),

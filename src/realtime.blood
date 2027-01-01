@@ -7,7 +7,7 @@ namespace supablood
 pub const RT_SCHEMA: str = "CREATE TABLE IF NOT EXISTS _realtime_changes (id INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, op TEXT NOT NULL, new_row TEXT, old_row TEXT, at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')));"
 
 /// The route id of `/realtime/v1/websocket`, after the REST and auth routes.
-pub const WS_ROUTE: u32 = 16
+pub const WS_ROUTE: u32 = 100
 
 /// Reads one Phoenix message, in the 2.0.0 array form or the 1.0.0 object form.
 pub const MSG_SQL: str = "SELECT CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[0]') ELSE json_extract(m, '$.join_ref') END AS TEXT) AS join_ref, CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[1]') ELSE json_extract(m, '$.ref') END AS TEXT) AS msg_ref, coalesce(CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[2]') ELSE json_extract(m, '$.topic') END AS TEXT), '') AS topic, coalesce(CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[3]') ELSE json_extract(m, '$.event') END AS TEXT), '') AS event, coalesce(json(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[4]') ELSE json_extract(m, '$.payload') END), '{}') AS payload FROM (SELECT ? AS m) WHERE json_valid(m)"
@@ -406,7 +406,7 @@ pub fn serve_realtime(port: u16, keys: Keys, rules: [Rule], inbox: std.sync.Shar
     let listener: std.os.Fd = http.listen(port)?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
-    let r: http.Reactor = http.Reactor.open(http.Config {}, listener.borrow().raw_fd(), 1024u64)?
+    let r: http.Reactor = http.Reactor.open(http.Config { max_body: 52428800 }, listener.borrow().raw_fd(), 1024u64)?
     let t: http.SocketTransport = http.SocketTransport { listener: listener.borrow() }
     defer r.close_sockets(t)
     let dates: http.DateCache = http.DateCache.new()

@@ -18,3 +18,11 @@ delete = "user_id = auth.uid()"
 [notes]
 select = "true"
 insert = "auth.role() = 'authenticated'"
+
+# Storage: each user reads and writes files inside a folder named after their user id,
+# like "<user id>/avatar.png". The columns are id, bucket_id, name and owner.
+[storage_objects]
+select = "name LIKE auth.uid() || '/%'"
+insert = "name LIKE auth.uid() || '/%'"
+update = "owner = auth.uid()"
+delete = "owner = auth.uid()"

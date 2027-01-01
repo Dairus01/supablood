@@ -258,6 +258,75 @@ test("realtime: a filter only sends matching rows", async () => {
   await admin.removeChannel(c);
 });
 
+test("storage: buckets, upload, list, download, update and remove", async () => {
+  const bucket = `files${stamp}`;
+  assert.equal((await admin.storage.createBucket(bucket, { public: false })).error, null);
+  assert.ok((await alice.storage.createBucket(`nope${stamp}`, { public: false })).error, "only the service key makes buckets");
+  const got = await admin.storage.getBucket(bucket);
+  assert.equal(got.error, null);
+  assert.equal(got.data.id, bucket);
+  assert.equal(got.data.public, false);
+
+  const files = alice.storage.from(bucket);
+  const text = "hello from supablood";
+  const up = await files.upload(`${aliceId}/hello.txt`, new Blob([text], { type: "text/plain" }));
+  assert.equal(up.error, null);
+  assert.equal(up.data.path, `${aliceId}/hello.txt`);
+  assert.equal(up.data.fullPath, `${bucket}/${aliceId}/hello.txt`);
+  assert.ok((await files.upload(`${aliceId}/hello.txt`, new Blob(["again"]))).error, "a second upload without upsert fails");
+
+  const bytes = new Uint8Array([0, 1, 2, 250, 255]);
+  assert.equal((await files.upload(`${aliceId}/data.bin`, bytes, { contentType: "application/octet-stream" })).error, null);
+
+  const dl = await files.download(`${aliceId}/hello.txt`);
+  assert.equal(dl.error, null);
+  assert.equal(await dl.data.text(), text);
+  const dl2 = await files.download(`${aliceId}/data.bin`);
+  assert.equal(dl2.error, null);
+  assert.deepEqual(new Uint8Array(await dl2.data.arrayBuffer()), bytes);
+
+  const ls = await files.list(aliceId);
+  assert.equal(ls.error, null);
+  assert.deepEqual(ls.data.map((f) => f.name), ["data.bin", "hello.txt"]);
+  assert.equal(ls.data[1].metadata.size, text.length);
+  const root = await files.list();
+  assert.equal(root.error, null);
+  assert.ok(root.data.some((f) => f.name === aliceId && f.id === null), "the user folder shows at the top");
+
+  const bobFiles = bob.storage.from(bucket);
+  assert.ok((await bobFiles.download(`${aliceId}/hello.txt`)).error, "bob cannot read alice's file");
+  assert.ok((await bobFiles.upload(`${aliceId}/evil.txt`, new Blob(["x"]))).error, "bob cannot write in alice's folder");
+  assert.deepEqual((await bobFiles.list(aliceId)).data, []);
+  assert.equal((await bobFiles.remove([`${aliceId}/hello.txt`])).data.length, 0);
+
+  assert.equal((await files.update(`${aliceId}/hello.txt`, new Blob(["changed"], { type: "text/plain" }))).error, null);
+  assert.equal(await (await files.download(`${aliceId}/hello.txt`)).data.text(), "changed");
+  assert.equal((await files.upload(`${aliceId}/hello.txt`, new Blob(["upserted"]), { upsert: true })).error, null);
+  assert.equal(await (await files.download(`${aliceId}/hello.txt`)).data.text(), "upserted");
+
+  const rm = await files.remove([`${aliceId}/hello.txt`, `${aliceId}/data.bin`]);
+  assert.equal(rm.error, null);
+  assert.equal(rm.data.length, 2);
+  assert.deepEqual((await files.list(aliceId)).data, []);
+  assert.equal((await admin.storage.deleteBucket(bucket)).error, null);
+});
+
+test("storage: a public bucket serves files with no key", async () => {
+  const bucket = `public${stamp}`;
+  assert.equal((await admin.storage.createBucket(bucket, { public: true })).error, null);
+  assert.equal((await admin.storage.from(bucket).upload("logo.txt", new Blob(["public file"], { type: "text/plain" }))).error, null);
+  const { data } = admin.storage.from(bucket).getPublicUrl("logo.txt");
+  const res = await fetch(data.publicUrl);
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), "public file");
+  const buckets = await anon.storage.listBuckets();
+  assert.equal(buckets.error, null);
+  assert.ok(buckets.data.some((b) => b.id === bucket));
+  assert.ok((await admin.storage.deleteBucket(bucket)).error, "a bucket with files cannot be deleted");
+  assert.equal((await admin.storage.emptyBucket(bucket)).error, null);
+  assert.equal((await admin.storage.deleteBucket(bucket)).error, null);
+});
+
 test("auth: log out", async () => {
   for (const client of [alice, bob]) {
     const out = await client.auth.signOut();
