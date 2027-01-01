@@ -27,7 +27,7 @@ jobs:
         continue-on-error: true
 
       - name: Lock packages
-        run: blood pkg lock 2>&1 | tail -20
+        run: blood pkg lock 2>&1 | tail -20; test "${PIPESTATUS[0]}" = 0
 
       - name: Check
         run: blood check --all-errors 2>&1 | tee check.log; test "${PIPESTATUS[0]}" = 0
