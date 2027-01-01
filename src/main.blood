@@ -10,6 +10,17 @@ pub fn run_schema_file() needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys
     }
 }
 
+/// Reads policies.toml from the current folder. No file means no rules, so only the
+/// service_role key can use tables.
+pub fn load_rules() -> Vec<Rule> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadPolicy } {
+    if !std.sys.Fs.exists("policies.toml")? {
+        let none: Vec<Rule> = []
+        return none
+    }
+    let text: str = std.sys.Fs.read_text("policies.toml")?
+    parse_policies(text)?
+}
+
 pub fn port_of() -> u16 needs { std.sys.Env } {
     let raw: str = std.sys.Env.var("PORT") ?? "54321"
     let n: u64 = std.num.parse_u64(raw) ?? 54321
@@ -27,12 +38,18 @@ pub fn main() -> u8 {
                     sql.exec_script(AUTH_SCHEMA)?
                     run_schema_file()?
                     let keys: Keys = load_keys()?
+                    let rules: Vec<Rule> = load_rules()?
                     let port: u16 = port_of()
                     std.sys.Stdio.eprintln("supablood $VERSION")
                     std.sys.Stdio.eprintln("API URL: http://127.0.0.1:$port")
                     std.sys.Stdio.eprintln("anon key: ${keys.anon}")
                     std.sys.Stdio.eprintln("service_role key: ${keys.service}")
-                    provide { Service(move keys) } {
+                    if rules.len() == 0 {
+                        std.sys.Stdio.eprintln("row level security: no policies.toml, so only the service_role key can use tables")
+                    } else {
+                        std.sys.Stdio.eprintln("row level security: ${rules.len()} rules from policies.toml")
+                    }
+                    provide { Service(move keys, move rules) } {
                         try {
                             http.serve(port)?
                             0u8
@@ -54,12 +71,16 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("error: $message")
                 1u8
             }
+            BadPolicy { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1u8
+            }
             std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("error: could not read schema.sql")
+                std.sys.Stdio.eprintln("error: could not read schema.sql or policies.toml")
                 1u8
             }
             std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("error: schema.sql is not valid UTF-8")
+                std.sys.Stdio.eprintln("error: schema.sql or policies.toml is not valid UTF-8")
                 1u8
             }
             err => {

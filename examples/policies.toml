@@ -1,0 +1,20 @@
+# Row level security for Supablood. Copy this file to policies.toml next to supablood.db.
+#
+# Each [table] lists who may select, insert, update or delete rows. A rule is a SQL
+# expression. auth.uid() is the logged in user's id and auth.role() is "anon" or
+# "authenticated". "all" covers any action without its own rule.
+#
+# A table or action with no rule is denied. The service_role key skips every rule,
+# so keep it on your server and never ship it in an app.
+
+# Each user sees and changes only their own todos.
+[todos]
+select = "user_id = auth.uid()"
+insert = "user_id = auth.uid()"
+update = "user_id = auth.uid()"
+delete = "user_id = auth.uid()"
+
+# Anyone can read notes, only logged in users can write them.
+[notes]
+select = "true"
+insert = "auth.role() = 'authenticated'"

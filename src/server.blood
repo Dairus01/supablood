@@ -151,7 +151,15 @@ pub fn rows_response(req: http.Request, status: u16, rows: [str], total: Option<
     r
 }
 
-pub fn handle_rest(req: http.Request, caller: Caller) -> http.Response needs { sql.Db } fails { sql.Error } {
+pub fn rls_denied(table: str) -> http.Response {
+    rest_error(403, "42501", "new row violates row-level security policy for table \"$table\"")
+}
+
+pub fn count_of(b: Built) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>(b.text, b.params)?
+}
+
+pub fn handle_rest(req: http.Request, caller: Caller, rules: [Rule]) -> http.Response needs { sql.Db } fails { sql.Error } {
     let .Some(table) = req.param(0) else {
         return rest_error(404, "PGRST205", "table not given")
     }
@@ -162,7 +170,6 @@ pub fn handle_rest(req: http.Request, caller: Caller) -> http.Response needs { s
     if cols.len() == 0 {
         return rest_error(404, "PGRST205", "Could not find the table '$table'")
     }
-    let _ = caller
     let q: str = std.bytes.to_str(req.query()) ?? ""
     let pairs: Vec<(str, str)> = http.Form.parse(q)
     let plan: Plan = parse_plan(pairs) catch {
@@ -183,8 +190,9 @@ pub fn handle_rest(req: http.Request, caller: Caller) -> http.Response needs { s
     let count: bool = prefer_has(req, "count=exact") || prefer_has(req, "count=planned") || prefer_has(req, "count=estimated")
     match req.method() {
         .Get | .Head => {
-            let rows: Vec<str> = run_rows(build_select(table, ret_cols, plan))?
-            let total: Option<i64> = if count { .Some(sql.scalar<i64>(build_count(table, plan).text, build_count(table, plan).params)?) } else { .None }
+            let guard: str = guard_for(rules, table, "select", caller)
+            let rows: Vec<str> = run_rows(build_select(table, ret_cols, plan, guard))?
+            let total: Option<i64> = if count { .Some(count_of(build_count(table, plan, guard))?) } else { .None }
             let r: http.Response = rows_response(req, 200, rows, total)
             if req.method() is .Head {
                 let empty: Vec<str> = []
@@ -204,6 +212,18 @@ pub fn handle_rest(req: http.Request, caller: Caller) -> http.Response needs { s
             }
             let merge: bool = prefer_has(req, "merge-duplicates")
             let ignore: bool = prefer_has(req, "ignore-duplicates")
+            let ins_guard: str = guard_for(rules, table, "insert", caller)
+            if ins_guard.len() > 0 {
+                if count_of(build_insert_check(cols, keys, rows_json, ins_guard))? > 0 {
+                    return rls_denied(table)
+                }
+                if merge && plan.on_conflict.len() > 0 {
+                    let up_guard: str = guard_for(rules, table, "update", caller)
+                    if count_of(build_conflict_check(table, plan.on_conflict, rows_json, up_guard))? > 0 {
+                        return rls_denied(table)
+                    }
+                }
+            }
             let b: Built = build_insert(table, keys, ret_cols, rows_json, true, plan.on_conflict, merge, ignore)
             let rows: Vec<str> = run_returning(b)?
             if returning {
@@ -220,14 +240,21 @@ pub fn handle_rest(req: http.Request, caller: Caller) -> http.Response needs { s
             if keys.len() == 0 {
                 return rest_error(400, "PGRST204", "no known columns in the body")
             }
-            let rows: Vec<str> = run_returning(build_update(table, keys, ret_cols, t, plan, true))?
+            let guard: str = guard_for(rules, table, "update", caller)
+            if guard.len() > 0 {
+                if count_of(build_update_check(table, cols, keys, t, plan, guard, guard))? > 0 {
+                    return rls_denied(table)
+                }
+            }
+            let rows: Vec<str> = run_returning(build_update(table, keys, ret_cols, t, plan, guard, true))?
             if returning {
                 return rows_response(req, 200, rows, .None)
             }
             http.Response.no_content()
         }
         .Delete => {
-            let rows: Vec<str> = run_returning(build_delete(table, ret_cols, plan, true))?
+            let guard: str = guard_for(rules, table, "delete", caller)
+            let rows: Vec<str> = run_returning(build_delete(table, ret_cols, plan, guard, true))?
             if returning {
                 return rows_response(req, 200, rows, .None)
             }
@@ -293,7 +320,7 @@ pub fn handle_auth(keys: Keys, req: http.Request, caller: Caller, route: u32) ->
     }
 }
 
-pub layer Service(move keys: Keys): http.App needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock } {
+pub layer Service(move keys: Keys, move rules: Vec<Rule>): http.App needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let rts: Vec<http.Endpoint> = routes()
         for i in 0..rts.len() {
@@ -317,7 +344,7 @@ pub layer Service(move keys: Keys): http.App needs { sql.Db, crypto.Crypto, std.
         }
         let ans: http.Response = try {
             if route <= 5 {
-                handle_rest(req, caller)?
+                handle_rest(req, caller, rules)?
             } else {
                 handle_auth(keys, req, caller, route)?
             }

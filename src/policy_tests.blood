@@ -1,0 +1,38 @@
+namespace supablood
+
+test "policies parse with comments and both quote styles" {
+    let text: str = "# rules\n[todos]\nselect = \"user_id = auth.uid()\"\nall = 'true'\n\n[notes]\ninsert = \"kind = 'public'\"\n"
+    let rules: Vec<Rule> = parse_policies(text)?
+    assert rules.len() == 3
+    assert rules[0].table == "todos"
+    assert rules[0].expr == "user_id = auth.uid()"
+    assert rules[2].expr == "kind = 'public'"
+}
+
+test "a rule needs a table first" {
+    let r: Option<Vec<Rule>> = try parse_policies("select = \"true\"\n")
+    assert r.is_none()
+}
+
+test "a bad action is refused" {
+    let r: Option<Vec<Rule>> = try parse_policies("[t]\nread = \"true\"\n")
+    assert r.is_none()
+}
+
+test "all is the fallback rule" {
+    let rules: Vec<Rule> = parse_policies("[t]\nall = \"true\"\ndelete = \"false\"\n")?
+    assert rule_for(rules, "t", "select") == Option<str>.Some("true")
+    assert rule_for(rules, "t", "delete") == Option<str>.Some("false")
+    assert rule_for(rules, "other", "select").is_none()
+}
+
+test "the caller goes into the rule as a quoted value" {
+    let c: Caller = Caller { role: "authenticated", uid: "ab'c" }
+    assert bind_rule("user_id = auth.uid()", c) == "coalesce((user_id = 'ab''c'), 0)"
+}
+
+test "the service role skips rules and missing rules deny" {
+    let rules: Vec<Rule> = []
+    assert guard_for(rules, "t", "select", Caller { role: "service_role", uid: "" }) == ""
+    assert guard_for(rules, "t", "select", Caller { role: "anon", uid: "" }) == "0"
+}

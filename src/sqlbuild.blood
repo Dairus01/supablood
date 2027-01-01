@@ -51,8 +51,13 @@ pub fn push_json_object(mut s: str, cols: [str]) {
     s.push(")")
 }
 
-pub fn push_where(mut s: str, mut params: Vec<sql.Val>, filters: [Filter]) {
+/// Adds the filters and, when it is not empty, the row level security guard.
+pub fn push_where(mut s: str, mut params: Vec<sql.Val>, filters: [Filter], guard: str) {
     let first: bool = true
+    if guard.len() > 0 {
+        s.push(" WHERE ($guard)")
+        first = false
+    }
     for f in filters {
         if first {
             s.push(" WHERE ")
@@ -166,21 +171,21 @@ pub fn push_limit(mut s: str, mut params: Vec<sql.Val>, limit: Option<u64>, offs
     }
 }
 
-pub fn build_select(table: str, cols: [str], plan: Plan) -> Built {
+pub fn build_select(table: str, cols: [str], plan: Plan, guard: str) -> Built {
     let s: str = "SELECT "
     push_json_object(mut s, cols)
     s.push(" AS j FROM ${qi(table)}")
     let params: Vec<sql.Val> = []
-    push_where(mut s, mut params, plan.filters)
+    push_where(mut s, mut params, plan.filters, guard)
     push_order(mut s, plan.order)
     push_limit(mut s, mut params, plan.limit, plan.offset)
     Built { text: s, params }
 }
 
-pub fn build_count(table: str, plan: Plan) -> Built {
+pub fn build_count(table: str, plan: Plan, guard: str) -> Built {
     let s: str = "SELECT count(*) FROM ${qi(table)}"
     let params: Vec<sql.Val> = []
-    push_where(mut s, mut params, plan.filters)
+    push_where(mut s, mut params, plan.filters, guard)
     Built { text: s, params }
 }
 
@@ -234,7 +239,7 @@ pub fn build_insert(table: str, keys: [str], ret_cols: [str], rows_json: str, re
     Built { text: s, params }
 }
 
-pub fn build_update(table: str, keys: [str], ret_cols: [str], body_json: str, plan: Plan, returning: bool) -> Built {
+pub fn build_update(table: str, keys: [str], ret_cols: [str], body_json: str, plan: Plan, guard: str, returning: bool) -> Built {
     let s: str = "UPDATE ${qi(table)} SET "
     let params: Vec<sql.Val> = []
     for i in 0..keys.len() {
@@ -245,7 +250,7 @@ pub fn build_update(table: str, keys: [str], ret_cols: [str], body_json: str, pl
         s.push("${qi(k)} = json_extract(?, '$.$k')")
         params.push(sql.text(body_json))
     }
-    push_where(mut s, mut params, plan.filters)
+    push_where(mut s, mut params, plan.filters, guard)
     if returning {
         s.push(" RETURNING ")
         push_json_object(mut s, ret_cols)
@@ -254,14 +259,61 @@ pub fn build_update(table: str, keys: [str], ret_cols: [str], body_json: str, pl
     Built { text: s, params }
 }
 
-pub fn build_delete(table: str, ret_cols: [str], plan: Plan, returning: bool) -> Built {
+pub fn build_delete(table: str, ret_cols: [str], plan: Plan, guard: str, returning: bool) -> Built {
     let s: str = "DELETE FROM ${qi(table)}"
     let params: Vec<sql.Val> = []
-    push_where(mut s, mut params, plan.filters)
+    push_where(mut s, mut params, plan.filters, guard)
     if returning {
         s.push(" RETURNING ")
         push_json_object(mut s, ret_cols)
         s.push(" AS j")
     }
     Built { text: s, params }
+}
+
+/// Counts new rows from the JSON body that break `check`. Columns missing from the body are NULL.
+pub fn build_insert_check(cols: [str], keys: [str], rows_json: str, check: str) -> Built {
+    let s: str = "SELECT count(*) FROM (SELECT "
+    for i in 0..cols.len() {
+        if i > 0 {
+            s.push(", ")
+        }
+        let c: str = cols[i].clone()
+        if keys.contains(c) {
+            s.push("json_extract(value, '$.$c') AS ${qi(c)}")
+        } else {
+            s.push("NULL AS ${qi(c)}")
+        }
+    }
+    s.push(" FROM json_each(?)) WHERE NOT ($check)")
+    Built { text: s, params: [sql.text(rows_json)] }
+}
+
+/// Counts rows an update would leave breaking `check`, using the new values from the body.
+pub fn build_update_check(table: str, cols: [str], keys: [str], body_json: str, plan: Plan, guard: str, check: str) -> Built {
+    let s: str = "SELECT count(*) FROM (SELECT "
+    let params: Vec<sql.Val> = []
+    for i in 0..cols.len() {
+        if i > 0 {
+            s.push(", ")
+        }
+        let c: str = cols[i].clone()
+        if keys.contains(c) {
+            s.push("json_extract(?, '$.$c') AS ${qi(c)}")
+            params.push(sql.text(body_json))
+        } else {
+            s.push("${qi(c)} AS ${qi(c)}")
+        }
+    }
+    s.push(" FROM ${qi(table)}")
+    push_where(mut s, mut params, plan.filters, guard)
+    s.push(") WHERE NOT ($check)")
+    Built { text: s, params }
+}
+
+/// Counts existing rows an upsert would overwrite that the caller may not update.
+pub fn build_conflict_check(table: str, on_conflict: str, rows_json: str, update_guard: str) -> Built {
+    let c: str = qi(on_conflict)
+    let s: str = "SELECT count(*) FROM ${qi(table)} WHERE $c IN (SELECT json_extract(value, '$.$on_conflict') FROM json_each(?)) AND NOT ($update_guard)"
+    Built { text: s, params: [sql.text(rows_json)] }
 }

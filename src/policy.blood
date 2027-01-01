@@ -1,0 +1,109 @@
+/// Row level security. Rules come from `policies.toml`:
+///
+///     [todos]
+///     select = "user_id = auth.uid()"
+///     all = "true"
+///
+/// Each rule is a SQL expression. `auth.uid()` is the logged in user's id and `auth.role()` is
+/// `anon` or `authenticated`. A table with no rule for an action denies it, except with the
+/// `service_role` key, which skips every rule.
+namespace supablood
+
+@derive(Eq, Show)
+pub struct Rule {
+    pub table: str
+    pub op: str
+    pub expr: str
+}
+
+@derive(Eq, Show)
+pub struct BadPolicy {
+    pub message: str
+}
+
+priv fn parse_policy_value(raw: str, line_no: u64) -> str fails { BadPolicy } {
+    let v: str = raw.trim()
+    if v.len() >= 2 && v.byte(0) == '\'' && v.byte(v.len() - 1) == '\'' {
+        return v[1..v.len() - 1].clone()
+    }
+    if v.len() >= 2 && v.byte(0) == '"' && v.byte(v.len() - 1) == '"' {
+        return v[1..v.len() - 1].replace("\\\"", "\"")
+    }
+    fail BadPolicy { message: "policies.toml line $line_no: the rule must be in quotes" }
+}
+
+pub fn parse_policies(text: str) -> Vec<Rule> fails { BadPolicy } {
+    let out: Vec<Rule> = []
+    let table: str = ""
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let line: str = raw.trim()
+        if line.len() == 0 || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") {
+            if !line.ends_with("]") {
+                fail BadPolicy { message: "policies.toml line $line_no: a table name needs [ and ]" }
+            }
+            let name: str = line[1..line.len() - 1].trim()
+            if !is_ident(name) {
+                fail BadPolicy { message: "policies.toml line $line_no: bad table name $name" }
+            }
+            table = name
+            continue
+        }
+        let eq: u64 = line.find("=") catch {
+            NotFound {} => fail BadPolicy { message: "policies.toml line $line_no: expected action = \"rule\"" },
+        }
+        if table.len() == 0 {
+            fail BadPolicy { message: "policies.toml line $line_no: put a [table] line before rules" }
+        }
+        let op: str = line[0..eq].trim()
+        if op != "select" && op != "insert" && op != "update" && op != "delete" && op != "all" {
+            fail BadPolicy { message: "policies.toml line $line_no: action must be select, insert, update, delete or all" }
+        }
+        let expr: str = parse_policy_value(line[eq + 1..].clone(), line_no)?
+        if expr.trim().len() == 0 {
+            fail BadPolicy { message: "policies.toml line $line_no: the rule is empty" }
+        }
+        out.push(Rule { table: table.clone(), op, expr })
+    }
+    out
+}
+
+/// The rule for `op` on `table`, falling back to `all`.
+pub fn rule_for(rules: [Rule], table: str, op: str) -> Option<str> {
+    for r in rules {
+        if r.table == table && r.op == op {
+            return .Some(r.expr.clone())
+        }
+    }
+    for r in rules {
+        if r.table == table && r.op == "all" {
+            return .Some(r.expr.clone())
+        }
+    }
+    .None
+}
+
+pub fn sql_lit(s: str) -> str {
+    "'${s.replace("'", "''")}'"
+}
+
+/// Puts the caller into a rule and wraps it so that NULL counts as false.
+pub fn bind_rule(expr: str, caller: Caller) -> str {
+    let e: str = expr.replace("auth.uid()", sql_lit(caller.uid)).replace("auth.role()", sql_lit(caller.role))
+    "coalesce(($e), 0)"
+}
+
+/// The guard to add to a WHERE clause: empty for the service role, `0` when no rule exists.
+pub fn guard_for(rules: [Rule], table: str, op: str, caller: Caller) -> str {
+    if caller.role == "service_role" {
+        return ""
+    }
+    match rule_for(rules, table, op) {
+        .Some(e) => bind_rule(e, caller),
+        .None => "0",
+    }
+}

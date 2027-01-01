@@ -1,117 +1,195 @@
-// Runs the real supabase-js client against a running Supablood.
-// Start Supablood first, then:
-//   SUPABLOOD_URL=http://localhost:54321 SUPABLOOD_ANON_KEY=... npm test
+// Runs the real supabase-js client against a running Supablood started with
+// examples/schema.sql and examples/policies.toml. Then:
+//   SUPABLOOD_URL=http://localhost:54321 SUPABLOOD_ANON_KEY=... SUPABLOOD_SERVICE_KEY=... npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createClient } from "@supabase/supabase-js";
 
 const url = process.env.SUPABLOOD_URL ?? "http://localhost:54321";
 const key = process.env.SUPABLOOD_ANON_KEY;
+const serviceKey = process.env.SUPABLOOD_SERVICE_KEY;
 if (!key) throw new Error("Set SUPABLOOD_ANON_KEY to the anon key Supablood prints");
+if (!serviceKey) throw new Error("Set SUPABLOOD_SERVICE_KEY to the service_role key Supablood prints");
 
-const supabase = createClient(url, key, { auth: { persistSession: false } });
-const email = `test${Date.now()}@example.com`;
+const opts = { auth: { persistSession: false } };
+const alice = createClient(url, key, opts);
+const bob = createClient(url, key, opts);
+const anon = createClient(url, key, opts);
+const admin = createClient(url, serviceKey, opts);
+const stamp = Date.now();
+const aliceEmail = `alice${stamp}@example.com`;
+const bobEmail = `bob${stamp}@example.com`;
 const password = "a-long-test-password";
+let aliceId;
+let bobId;
 
-test("auth: sign up and log in", async () => {
-  const up = await supabase.auth.signUp({ email, password });
-  assert.equal(up.error, null);
-  assert.equal(up.data.user.email, email);
-  const inn = await supabase.auth.signInWithPassword({ email, password });
-  assert.equal(inn.error, null);
-  assert.ok(inn.data.session?.access_token);
+test("auth: sign up and log in two users", async () => {
+  for (const [client, email] of [[alice, aliceEmail], [bob, bobEmail]]) {
+    const up = await client.auth.signUp({ email, password });
+    assert.equal(up.error, null);
+    assert.equal(up.data.user.email, email);
+    const inn = await client.auth.signInWithPassword({ email, password });
+    assert.equal(inn.error, null);
+    assert.ok(inn.data.session?.access_token);
+  }
+  aliceId = (await alice.auth.getUser()).data.user.id;
+  bobId = (await bob.auth.getUser()).data.user.id;
+  assert.notEqual(aliceId, bobId);
 });
 
 test("auth: a wrong password is refused", async () => {
-  const other = createClient(url, key, { auth: { persistSession: false } });
-  const bad = await other.auth.signInWithPassword({ email, password: "not-the-password" });
+  const other = createClient(url, key, opts);
+  const bad = await other.auth.signInWithPassword({ email: aliceEmail, password: "not-the-password" });
   assert.ok(bad.error);
   assert.equal(bad.data.session, null);
 });
 
 test("auth: get user and refresh the session", async () => {
-  const me = await supabase.auth.getUser();
+  const me = await alice.auth.getUser();
   assert.equal(me.error, null);
-  assert.equal(me.data.user.email, email);
-  const r = await supabase.auth.refreshSession();
+  assert.equal(me.data.user.email, aliceEmail);
+  const r = await alice.auth.refreshSession();
   assert.equal(r.error, null);
   assert.ok(r.data.session?.access_token);
 });
 
 test("rest: insert, filter, update, delete", async () => {
-  const { data: { user } } = await supabase.auth.getUser();
-  const ins = await supabase.from("todos").insert({ title: "first", user_id: user.id }).select().single();
+  const ins = await alice.from("todos").insert({ title: "first", user_id: aliceId }).select().single();
   assert.equal(ins.error, null);
   assert.equal(ins.data.title, "first");
 
-  const eq = await supabase.from("todos").select("*").eq("id", ins.data.id);
+  const eq = await alice.from("todos").select("*").eq("id", ins.data.id);
   assert.equal(eq.data.length, 1);
 
-  const up = await supabase.from("todos").update({ title: "changed" }).eq("id", ins.data.id).select().single();
+  const up = await alice.from("todos").update({ title: "changed" }).eq("id", ins.data.id).select().single();
   assert.equal(up.data.title, "changed");
 
-  const count = await supabase.from("todos").select("*", { count: "exact", head: true });
+  const count = await alice.from("todos").select("*", { count: "exact", head: true });
   assert.ok(count.count >= 1);
 
-  const del = await supabase.from("todos").delete().eq("id", ins.data.id);
+  const del = await alice.from("todos").delete().eq("id", ins.data.id);
   assert.equal(del.error, null);
-  const gone = await supabase.from("todos").select("id").eq("id", ins.data.id);
+  const gone = await alice.from("todos").select("id").eq("id", ins.data.id);
   assert.equal(gone.data.length, 0);
 });
 
 test("rest: many rows, order, range, in, ilike and is null", async () => {
   const titles = ["buy milk", "Buy bread", "walk dog", "call mum", "pay rent"];
-  const many = await supabase.from("todos").insert(titles.map((title) => ({ title, tag: "batch" }))).select("id, title");
+  const many = await alice.from("todos").insert(titles.map((title) => ({ title, tag: "batch", user_id: aliceId }))).select("id, title");
   assert.equal(many.error, null);
   assert.equal(many.data.length, 5);
 
-  const ordered = await supabase.from("todos").select("title").eq("tag", "batch").order("title", { ascending: false }).range(0, 1);
+  const ordered = await alice.from("todos").select("title").eq("tag", "batch").order("title", { ascending: false }).range(0, 1);
   assert.equal(ordered.error, null);
   assert.deepEqual(ordered.data.map((r) => r.title), ["walk dog", "pay rent"]);
 
-  const inList = await supabase.from("todos").select("title").in("title", ["walk dog", "call mum"]);
+  const inList = await alice.from("todos").select("title").in("title", ["walk dog", "call mum"]);
   assert.equal(inList.data.length, 2);
 
-  const like = await supabase.from("todos").select("title").ilike("title", "%buy%");
+  const like = await alice.from("todos").select("title").ilike("title", "%buy%");
   assert.equal(like.data.length, 2);
 
-  const nulls = await supabase.from("todos").select("id").eq("tag", "batch").is("user_id", null);
+  const nulls = await alice.from("todos").select("id").eq("tag", "batch").is("slug", null);
   assert.equal(nulls.data.length, 5);
 
-  const single = await supabase.from("todos").select("id").eq("tag", "batch").single();
+  const single = await alice.from("todos").select("id").eq("tag", "batch").single();
   assert.ok(single.error, "single() on many rows should fail");
 
-  const maybe = await supabase.from("todos").select("id").eq("title", "no such todo").maybeSingle();
+  const maybe = await alice.from("todos").select("id").eq("title", "no such todo").maybeSingle();
   assert.equal(maybe.error, null);
   assert.equal(maybe.data, null);
-
-  const cleanup = await supabase.from("todos").delete().eq("tag", "batch");
-  assert.equal(cleanup.error, null);
 });
 
 test("rest: upsert merges on a unique column", async () => {
-  const a = await supabase.from("todos").upsert({ slug: "same", title: "v1" }, { onConflict: "slug" }).select().single();
+  const a = await alice.from("todos").upsert({ slug: `same${stamp}`, title: "v1", user_id: aliceId }, { onConflict: "slug" }).select().single();
   assert.equal(a.error, null);
-  const b = await supabase.from("todos").upsert({ slug: "same", title: "v2" }, { onConflict: "slug" }).select().single();
+  const b = await alice.from("todos").upsert({ slug: `same${stamp}`, title: "v2", user_id: aliceId }, { onConflict: "slug" }).select().single();
   assert.equal(b.error, null);
   assert.equal(b.data.id, a.data.id);
   assert.equal(b.data.title, "v2");
 });
 
 test("rest: an unknown table and an unknown column give errors", async () => {
-  const t = await supabase.from("no_such_table").select("*");
+  const t = await alice.from("no_such_table").select("*");
   assert.ok(t.error);
-  const c = await supabase.from("todos").select("nope");
+  const c = await alice.from("todos").select("nope");
   assert.ok(c.error);
 });
 
 test("a bad api key is refused", async () => {
-  const bad = createClient(url, "not-a-key", { auth: { persistSession: false } });
+  const bad = createClient(url, "not-a-key", opts);
   const r = await bad.from("todos").select("*");
   assert.ok(r.error);
 });
 
+test("row level security: nobody else sees or changes alice's todos", async () => {
+  const mine = await alice.from("todos").insert({ title: "alice only", slug: `private${stamp}`, user_id: aliceId }).select().single();
+  assert.equal(mine.error, null);
+  const id = mine.data.id;
+
+  const anonRows = await anon.from("todos").select("*");
+  assert.equal(anonRows.error, null);
+  assert.equal(anonRows.data.length, 0);
+
+  const bobRows = await bob.from("todos").select("*").eq("id", id);
+  assert.equal(bobRows.data.length, 0);
+
+  const bobCount = await bob.from("todos").select("*", { count: "exact", head: true });
+  assert.equal(bobCount.count, 0);
+
+  const bobFake = await bob.from("todos").insert({ title: "as alice", user_id: aliceId });
+  assert.ok(bobFake.error, "bob must not insert rows for alice");
+  assert.equal(bobFake.error.code, "42501");
+
+  const bobNull = await bob.from("todos").insert({ title: "no owner" });
+  assert.ok(bobNull.error, "a row without an owner breaks the rule");
+
+  const bobEdit = await bob.from("todos").update({ title: "hacked" }).eq("id", id).select();
+  assert.equal(bobEdit.error, null);
+  assert.equal(bobEdit.data.length, 0);
+
+  const bobDelete = await bob.from("todos").delete().eq("id", id).select();
+  assert.equal(bobDelete.data.length, 0);
+
+  const bobUpsert = await bob.from("todos").upsert({ slug: `private${stamp}`, title: "taken", user_id: bobId }, { onConflict: "slug" });
+  assert.ok(bobUpsert.error, "bob must not overwrite alice's row through upsert");
+
+  const giveAway = await alice.from("todos").update({ user_id: bobId }).eq("id", id);
+  assert.ok(giveAway.error, "a row must still pass the rule after an update");
+
+  const still = await alice.from("todos").select("title, user_id").eq("id", id).single();
+  assert.equal(still.data.title, "alice only");
+  assert.equal(still.data.user_id, aliceId);
+
+  const bobOwn = await bob.from("todos").insert({ title: "bob's", user_id: bobId }).select().single();
+  assert.equal(bobOwn.error, null);
+});
+
+test("row level security: the service_role key sees every row", async () => {
+  const all = await admin.from("todos").select("user_id");
+  assert.equal(all.error, null);
+  const owners = new Set(all.data.map((r) => r.user_id));
+  assert.ok(owners.has(aliceId));
+  assert.ok(owners.has(bobId));
+});
+
+test("row level security: public read, logged in write", async () => {
+  const noWrite = await anon.from("notes").insert({ body: "from anon" });
+  assert.ok(noWrite.error);
+
+  const write = await alice.from("notes").insert({ body: `hello ${stamp}` }).select().single();
+  assert.equal(write.error, null);
+
+  const read = await anon.from("notes").select("body").eq("body", `hello ${stamp}`);
+  assert.equal(read.data.length, 1);
+
+  const noDelete = await alice.from("notes").delete().eq("id", write.data.id).select();
+  assert.equal(noDelete.data.length, 0, "notes has no delete rule, so nothing is deleted");
+});
+
 test("auth: log out", async () => {
-  const out = await supabase.auth.signOut();
-  assert.equal(out.error, null);
+  for (const client of [alice, bob]) {
+    const out = await client.auth.signOut();
+    assert.equal(out.error, null);
+  }
 });
