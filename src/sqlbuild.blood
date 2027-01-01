@@ -7,6 +7,15 @@ pub struct Built {
     pub params: Vec<sql.Val>
 }
 
+pub fn has_str(xs: [str], x: str) -> bool {
+    for y in xs {
+        if y == x {
+            return true
+        }
+    }
+    false
+}
+
 pub fn qi(name: str) -> str {
     "\"$name\""
 }
@@ -279,7 +288,7 @@ pub fn build_insert_check(cols: [str], keys: [str], rows_json: str, check: str) 
             s.push(", ")
         }
         let c: str = cols[i].clone()
-        if keys.contains(c) {
+        if has_str(keys, c) {
             s.push("json_extract(value, '$.$c') AS ${qi(c)}")
         } else {
             s.push("NULL AS ${qi(c)}")
@@ -298,7 +307,7 @@ pub fn build_update_check(table: str, cols: [str], keys: [str], body_json: str, 
             s.push(", ")
         }
         let c: str = cols[i].clone()
-        if keys.contains(c) {
+        if has_str(keys, c) {
             s.push("json_extract(?, '$.$c') AS ${qi(c)}")
             params.push(sql.text(body_json))
         } else {

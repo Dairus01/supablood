@@ -27,7 +27,8 @@ priv fn parse_policy_value(raw: str, line_no: u64) -> str fails { BadPolicy } {
         return v[1..v.len() - 1].clone()
     }
     if v.len() >= 2 && v.byte(0) == '"' && v.byte(v.len() - 1) == '"' {
-        return v[1..v.len() - 1].replace("\\\"", "\"")
+        let inner: str = v[1..v.len() - 1].clone()
+        return inner.replace("\\\"", "\"").clone()
     }
     fail BadPolicy { message: "policies.toml line $line_no: the rule must be in quotes" }
 }
