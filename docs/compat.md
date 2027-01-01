@@ -26,4 +26,7 @@ Known gaps in calls that work: `select` takes plain column names only (no embedd
 | Storage | `storage.from(b).download()` | works |
 | Storage | `storage.from(b).list()` | works |
 | Storage | `storage.from(b).remove()` | works |
+| Storage | `storage.from(b).update()`, `getPublicUrl()` | works |
+| Storage | `storage.createBucket()`, `getBucket()`, `listBuckets()`, `updateBucket()`, `emptyBucket()`, `deleteBucket()` | works |
+| Storage | signed URLs, `move()`, `copy()`, image transforms | not yet |
 | Functions | `functions.invoke()` | not planned |
