@@ -389,6 +389,13 @@ pub fn broadcast(mut conns: Vec<WsConn>, ch: ChangeRow, rules: [Rule]) needs { s
     }
 }
 
+pub fn close_all(move conns: Vec<WsConn>) needs { std.sys.Net } {
+    for c in move conns {
+        let WsConn { fd, rx: _, v2: _, caller: _, subs: _, dead: _ } = move c
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
 /// Serves REST, auth and realtime on one port. It runs the HTTP server's reactor itself so it
 /// can keep the WebSocket sockets the server hands over and send them changes between turns.
 pub fn serve_realtime(port: u16, keys: Keys, rules: [Rule], inbox: std.sync.Shared<std.sync.Mutex<RtInbox>>)
@@ -404,6 +411,7 @@ pub fn serve_realtime(port: u16, keys: Keys, rules: [Rule], inbox: std.sync.Shar
     defer r.close_sockets(t)
     let dates: http.DateCache = http.DateCache.new()
     let conns: Vec<WsConn> = []
+    defer close_all(move conns)
     let metas: Vec<WsMeta> = []
     let last: i64 = sql.scalar<i64>("SELECT coalesce(max(id), 0) FROM _realtime_changes", [])?
     let next_sub: i64 = 1
