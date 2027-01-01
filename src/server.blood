@@ -239,7 +239,7 @@ pub fn handle_rest(req: http.Request, caller: Caller) -> http.Response needs { s
 
 pub fn handle_auth(keys: Keys, req: http.Request, caller: Caller, route: u32) -> http.Response
     needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
-    fails { sql.Error, jwt.Error, std.os.Errno, crypto.Error }
+    fails { sql.Error, Oops }
 {
     match route {
         6 => {
@@ -322,6 +322,7 @@ pub layer Service(move keys: Keys): http.App needs { sql.Db, crypto.Crypto, std.
                 handle_auth(keys, req, caller, route)?
             }
         } catch {
+            Oops { message } => rest_error(500, "XX000", message),
             err => rest_error(500, "XX000", std.text.show(err)),
         }
         add_cors(ans)

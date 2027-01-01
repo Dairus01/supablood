@@ -101,6 +101,12 @@ pub struct AuthError {
     pub msg: str
 }
 
+/// One error type for failures that are not database errors, so callers can print them.
+@derive(Show)
+pub struct Oops {
+    pub message: str
+}
+
 pub struct AuthFail {
     pub status: u16
     pub code: str
@@ -113,9 +119,18 @@ pub fn now_s() -> i64 needs { std.sys.Clock } {
     std.time.wall_ns() / 1_000_000_000
 }
 
-pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
-    let b: Vec<u8> = std.sys.Random.bytes(n)?
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { Oops } {
+    let b: Vec<u8> = std.sys.Random.bytes(n) catch {
+        e => fail Oops { message: "random source failed: ${std.text.show(e)}" },
+    }
     std.enc.hex_str(b)
+}
+
+pub fn new_uuid() -> str needs { std.sys.Random } fails { Oops } {
+    let u: std.Uuid = std.Uuid.v4() catch {
+        e => fail Oops { message: "random source failed: ${std.text.show(e)}" },
+    }
+    u.text()
 }
 
 priv fn meta_get(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
@@ -129,9 +144,14 @@ priv fn meta_set(key: str, value: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("INSERT INTO _supablood_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [sql.text(key), sql.text(value)])?
 }
 
-pub fn sign_token(secret: str, claims: TokenClaims) -> str needs { crypto.Crypto } fails { jwt.Error } {
-    let key: jwt.SigningKey = jwt.SigningKey.hs256(std.bytes.of_str(secret))?
-    jwt.sign_typed(jwt.Header.with_typ(.HS256, "JWT"), claims, key)?
+pub fn sign_token(secret: str, claims: TokenClaims) -> str needs { crypto.Crypto } fails { Oops } {
+    let t: str = try {
+        let key: jwt.SigningKey = jwt.SigningKey.hs256(std.bytes.of_str(secret))?
+        jwt.sign_typed(jwt.Header.with_typ(.HS256, "JWT"), claims, key)?
+    } catch {
+        e => fail Oops { message: "could not sign token: ${std.text.show(e)}" },
+    }
+    t
 }
 
 pub fn verify_token(secret: str, token: str, now: i64) -> TokenClaims needs { crypto.Crypto } fails { jwt.Error } {
@@ -149,7 +169,7 @@ pub fn verify_token(secret: str, token: str, now: i64) -> TokenClaims needs { cr
 /// `SUPABLOOD_JWT_SECRET` overrides the stored secret.
 pub fn load_keys() -> Keys
     needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock, std.sys.Env }
-    fails { sql.Error, jwt.Error, std.os.Errno }
+    fails { sql.Error, Oops }
 {
     let secret: str = match std.sys.Env.var("SUPABLOOD_JWT_SECRET") {
         .Some(s) => s,
@@ -185,9 +205,11 @@ pub fn load_keys() -> Keys
     Keys { secret, anon, service }
 }
 
-pub fn hash_password(password: str, salt: str) -> str needs { crypto.Crypto } fails { crypto.Error } {
+pub fn hash_password(password: str, salt: str) -> str needs { crypto.Crypto } fails { Oops } {
     let params: crypto.argon2.Params = crypto.argon2.Params { mem_kib: 19_456, iterations: 2, parallelism: 1 }
-    let out: Vec<u8> = crypto.argon2.hash(std.bytes.of_str(password), std.bytes.of_str(salt), params, 32)?
+    let out: Vec<u8> = crypto.argon2.hash(std.bytes.of_str(password), std.bytes.of_str(salt), params, 32) catch {
+        e => fail Oops { message: "could not hash password: ${std.text.show(e)}" },
+    }
     std.enc.hex_str(out)
 }
 
@@ -214,10 +236,10 @@ priv fn find_user_by_id(id: str) -> Option<UserRow> needs { sql.Db } fails { sql
 /// Makes a new access token and refresh token for `u`.
 pub fn new_session(keys: Keys, u: UserRow) -> SessionJson
     needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
-    fails { sql.Error, jwt.Error, std.os.Errno }
+    fails { sql.Error, Oops }
 {
     let now: i64 = now_s()
-    let session_id: str = std.Uuid.v4()?.text()
+    let session_id: str = new_uuid()?
     let access: str = sign_token(keys.secret, TokenClaims {
         sub: u.id.clone(),
         email: u.email.clone(),
@@ -243,7 +265,7 @@ priv fn fail_auth(status: u16, code: str, msg: str) -> AuthFail {
 
 pub fn signup(keys: Keys, body: PasswordBody) -> Result<SessionJson, AuthFail>
     needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
-    fails { sql.Error, jwt.Error, std.os.Errno, crypto.Error }
+    fails { sql.Error, Oops }
 {
     let email: str = std.text.ascii_lower_str(body.email.trim())
     if email.len() < 3 || !email.contains("@") {
@@ -255,7 +277,7 @@ pub fn signup(keys: Keys, body: PasswordBody) -> Result<SessionJson, AuthFail>
     if find_user_by_email(email)? is .Some(_) {
         return .Err(fail_auth(422, "user_already_exists", "User already registered"))
     }
-    let id: str = std.Uuid.v4()?.text()
+    let id: str = new_uuid()?
     let salt: str = random_hex(16)?
     let hash: str = hash_password(body.password, salt)?
     let _ = sql.exec("INSERT INTO _auth_users(id, email, password_hash, salt, created_at, updated_at) VALUES(?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))", [sql.text(id), sql.text(email), sql.text(hash), sql.text(salt)])?
@@ -267,7 +289,7 @@ pub fn signup(keys: Keys, body: PasswordBody) -> Result<SessionJson, AuthFail>
 
 pub fn password_login(keys: Keys, body: PasswordBody) -> Result<SessionJson, AuthFail>
     needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
-    fails { sql.Error, jwt.Error, std.os.Errno, crypto.Error }
+    fails { sql.Error, Oops }
 {
     let email: str = std.text.ascii_lower_str(body.email.trim())
     let .Some(u) = find_user_by_email(email)? else {
@@ -283,7 +305,7 @@ pub fn password_login(keys: Keys, body: PasswordBody) -> Result<SessionJson, Aut
 
 pub fn refresh_login(keys: Keys, body: RefreshBody) -> Result<SessionJson, AuthFail>
     needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
-    fails { sql.Error, jwt.Error, std.os.Errno }
+    fails { sql.Error, Oops }
 {
     let .Some(r) = sql.query_opt<RefreshRow>("SELECT user_id, revoked FROM _auth_refresh WHERE token = ?", [sql.text(body.refresh_token)])? else {
         return .Err(fail_auth(400, "refresh_token_not_found", "Invalid Refresh Token: Refresh Token Not Found"))

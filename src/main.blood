@@ -50,6 +50,18 @@ pub fn main() -> u8 {
                 }
             }
         } catch {
+            Oops { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1u8
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: could not read schema.sql")
+                1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: schema.sql is not valid UTF-8")
+                1u8
+            }
             err => {
                 std.sys.Stdio.eprintln("error: ${std.text.show(err)}")
                 1u8
