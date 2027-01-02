@@ -36,7 +36,10 @@ docker compose pull -q
 SB_SIZE=$(docker compose config --images | sort -u | xargs docker image inspect --format '{{.Size}}' | awk '{s+=$1} END {print s}' | mb)
 # "Started" means every container reports healthy, which is what docker compose --wait checks
 t=$(date +%s%N)
-if ! docker compose up -d --wait --wait-timeout 600 >/dev/null 2>&1; then
+# The database pooler (supavisor) is left out: it needs a higher open file limit than
+# GitHub's runners allow, and the HTTP APIs do not use it.
+SERVICES=$(docker compose config --services | grep -v '^supavisor$' | tr '\n' ' ')
+if ! docker compose up -d --wait --wait-timeout 600 $SERVICES >/dev/null 2>&1; then
   docker compose ps
   docker compose logs --tail 40 supavisor
   echo "Supabase did not become healthy within 10 minutes" >&2
@@ -96,6 +99,6 @@ cat > "$OUT" <<MD
 | One row by id, requests per second | ${SB_ONE} | ${BL_ONE} |
 | 50 rows, requests per second | ${SB_FIFTY} | ${BL_FIFTY} |
 
-Measured on ${CPU}, ${CORES} cores, ${RAM} GB of memory, $(date -u +'%d %B %Y'). Supabase is the official Docker Compose setup from supabase/supabase at commit ${SB_COMMIT}, with its default settings. Supablood is ${BL_VERSION}. Both used the anon key and an access rule on a table of 100,000 rows, with wrk at 16 connections for 10 seconds, requests going through Kong for Supabase. Memory is measured 60 seconds after start, before the speed test.
+Measured on ${CPU}, ${CORES} cores, ${RAM} GB of memory, $(date -u +'%d %B %Y'). Supabase is the official Docker Compose setup from supabase/supabase at commit ${SB_COMMIT}, with its default settings. Supablood is ${BL_VERSION}. Both used the anon key and an access rule on a table of 100,000 rows, with wrk at 16 connections for 10 seconds, requests going through Kong for Supabase. Memory is measured 60 seconds after start, before the speed test. Supabase's database pooler (supavisor) was left out because it cannot raise its open file limit on GitHub's runners, so Supabase's real totals are a little higher.
 MD
 cat "$OUT"
