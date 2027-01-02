@@ -1,0 +1,40 @@
+name: demo
+
+# Records the two tab todo demo against the latest Supablood release.
+on:
+  workflow_dispatch:
+  push:
+    branches: [launch]
+    paths: [demo/**, examples/todo-app/**, .github/workflows/demo.yml]
+
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Start Supablood
+        run: |
+          mkdir run && cd run && sh ../install.sh
+          cp ../examples/schema.sql ../examples/policies.toml .
+          ./supablood > server.log 2>&1 &
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:54321/rest/v1/ && break; sleep 1; done
+      - name: Serve the demo page
+        run: cd examples/todo-app && (python3 -m http.server 8080 > /dev/null 2>&1 &)
+      - name: Record
+        run: |
+          npm install --no-save playwright@1
+          npx playwright install --with-deps chromium
+          export SUPABLOOD_ANON_KEY=$(sed -n 's/^anon key: //p' run/server.log)
+          node demo/record.mjs
+      - name: Make the GIF
+        run: sh demo/make-gif.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demo
+          path: |
+            demo/demo.gif
+            demo/demo.mp4

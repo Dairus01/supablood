@@ -10,3 +10,6 @@ dist/
 .env
 .blood/
 /supablood
+demo/out/
+demo/demo.gif
+demo/demo.mp4

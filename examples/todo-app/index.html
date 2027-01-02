@@ -5,67 +5,128 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Supablood todo demo</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 480px; margin: 40px auto; padding: 0 16px; }
-    input, button { font: inherit; padding: 6px 10px; }
-    li { margin: 6px 0; }
-    .muted { color: #888; }
+    :root { color-scheme: dark; --red: #e11d48; --bg: #0e0a0c; --panel: #1a1417; --muted: #9a9096; }
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, sans-serif; background: var(--bg); color: #f4f1f2; max-width: 520px; margin: 48px auto; padding: 0 16px; }
+    h1 { margin: 0 0 4px; font-size: 32px; }
+    h1 span { color: var(--red); }
+    p.muted, .muted { color: var(--muted); }
+    section { background: var(--panel); border-radius: 14px; padding: 18px; margin-top: 18px; }
+    input, button { font: inherit; padding: 9px 12px; border-radius: 9px; border: 1px solid #3a3035; background: #120d10; color: inherit; }
+    input { width: 100%; margin: 4px 0 10px; }
+    button { background: var(--red); border-color: var(--red); cursor: pointer; font-weight: 600; }
+    button.quiet { background: transparent; border-color: #3a3035; }
+    form.row { display: flex; gap: 8px; }
+    form.row input { margin: 0; }
+    ul { list-style: none; padding: 0; margin: 14px 0; }
+    li { display: flex; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: 9px; background: #120d10; margin: 6px 0; }
+    li.new { animation: flash 1.2s ease-out; }
+    @keyframes flash { from { background: #5b1024; } to { background: #120d10; } }
+    li button { padding: 2px 10px; }
+    .live { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; color: var(--muted); }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #555; }
+    .dot.on { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+    .err { color: #fb7185; min-height: 1.2em; }
   </style>
 </head>
 <body>
-  <h1>🩸 Todos</h1>
-  <p class="muted">A normal supabase-js app. Only SUPABASE_URL and SUPABASE_KEY point at Supablood.</p>
+  <h1><span>🩸</span> Todos</h1>
+  <p class="muted">A normal supabase-js app. Only the URL and the key point at Supablood. Open it in two tabs and watch them update together.</p>
 
-  <section id="login">
+  <section id="setup">
+    <label>Supablood URL <input id="url" value="http://localhost:54321"></label>
+    <label>anon key <input id="key" placeholder="paste the anon key Supablood prints"></label>
+    <button id="connect">Connect</button>
+  </section>
+
+  <section id="login" hidden>
     <input id="email" type="email" placeholder="email">
-    <input id="password" type="password" placeholder="password">
+    <input id="password" type="password" placeholder="password (6 or more characters)">
     <button id="signup">Sign up</button>
-    <button id="signin">Log in</button>
+    <button id="signin" class="quiet">Log in</button>
   </section>
 
   <section id="app" hidden>
-    <form id="add"><input id="title" placeholder="New todo"> <button>Add</button></form>
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <span class="muted" id="who"></span>
+      <span class="live"><span class="dot" id="dot"></span><span id="livetext">connecting</span></span>
+    </div>
     <ul id="list"></ul>
-    <button id="signout">Log out</button>
+    <form id="add" class="row"><input id="title" placeholder="New todo" autocomplete="off"> <button>Add</button></form>
+    <p style="margin-top:14px"><button id="signout" class="quiet">Log out</button> <button id="reset" class="quiet">Change server</button></p>
   </section>
+
+  <p class="err" id="err"></p>
 
   <script type="module">
     import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
-    // The one line that changes: point at Supablood instead of supabase.co
-    const SUPABASE_URL = "http://localhost:54321";
-    const SUPABASE_KEY = "paste the anon key Supablood prints";
-
-    const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
     const $ = (id) => document.getElementById(id);
+    const saved = JSON.parse(localStorage.getItem("supablood-demo") ?? "{}");
+    let supabase = null;
+    const seen = new Set();
+
+    function fail(error) { $("err").textContent = error ? error.message ?? String(error) : ""; }
+
+    function start(url, key) {
+      // The one line that changes in a real app: createClient points at Supablood.
+      supabase = createClient(url, key);
+      $("setup").hidden = true;
+      supabase.channel("todos")
+        .on("postgres_changes", { event: "*", schema: "public", table: "todos" }, render)
+        .subscribe((status) => {
+          const on = status === "SUBSCRIBED";
+          $("dot").classList.toggle("on", on);
+          $("livetext").textContent = on ? "live" : status.toLowerCase();
+        });
+      supabase.auth.onAuthStateChange(() => render());
+      render();
+    }
 
     async function render() {
       const { data: { user } } = await supabase.auth.getUser();
       $("login").hidden = !!user;
       $("app").hidden = !user;
       if (!user) return;
-      const { data } = await supabase.from("todos").select("*").order("id");
+      $("who").textContent = user.email;
+      const { data, error } = await supabase.from("todos").select("*").order("id");
+      fail(error);
       $("list").innerHTML = "";
       for (const t of data ?? []) {
         const li = document.createElement("li");
-        li.textContent = t.title;
-        li.onclick = async () => { await supabase.from("todos").delete().eq("id", t.id); render(); };
+        if (!seen.has(t.id) && seen.size > 0) li.classList.add("new");
+        seen.add(t.id);
+        const title = document.createElement("span");
+        title.textContent = t.title;
+        const done = document.createElement("button");
+        done.className = "quiet";
+        done.textContent = "Done";
+        done.onclick = async () => fail((await supabase.from("todos").delete().eq("id", t.id)).error);
+        li.append(title, done);
         $("list").append(li);
       }
     }
 
-    $("signup").onclick = async () => { await supabase.auth.signUp({ email: $("email").value, password: $("password").value }); render(); };
-    $("signin").onclick = async () => { await supabase.auth.signInWithPassword({ email: $("email").value, password: $("password").value }); render(); };
+    $("connect").onclick = () => {
+      const url = $("url").value.trim(), key = $("key").value.trim();
+      if (!key) return fail(new Error("Paste the anon key first"));
+      localStorage.setItem("supablood-demo", JSON.stringify({ url, key }));
+      start(url, key);
+    };
+    $("reset").onclick = () => { localStorage.removeItem("supablood-demo"); location.reload(); };
+    $("signup").onclick = async () => fail((await supabase.auth.signUp({ email: $("email").value, password: $("password").value })).error);
+    $("signin").onclick = async () => fail((await supabase.auth.signInWithPassword({ email: $("email").value, password: $("password").value })).error);
     $("signout").onclick = async () => { await supabase.auth.signOut(); render(); };
     $("add").onsubmit = async (e) => {
       e.preventDefault();
+      const title = $("title").value.trim();
+      if (!title) return;
       const { data: { user } } = await supabase.auth.getUser();
-      await supabase.from("todos").insert({ title: $("title").value, user_id: user.id });
+      fail((await supabase.from("todos").insert({ title, user_id: user.id })).error);
       $("title").value = "";
-      render();
     };
 
-    supabase.channel("todos").on("postgres_changes", { event: "*", schema: "public", table: "todos" }, render).subscribe();
-    render();
+    if (saved.url && saved.key) start(saved.url, saved.key);
   </script>
 </body>
 </html>
