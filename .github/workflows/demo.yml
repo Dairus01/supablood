@@ -7,6 +7,9 @@ on:
     branches: [launch]
     paths: [demo/**, examples/todo-app/**, .github/workflows/demo.yml]
 
+permissions:
+  contents: write
+
 jobs:
   record:
     runs-on: ubuntu-24.04
@@ -38,3 +41,14 @@ jobs:
           path: |
             demo/demo.gif
             demo/demo.mp4
+      - name: Save the GIF in the branch
+        if: github.ref == 'refs/heads/launch'
+        run: |
+          mkdir -p docs/assets
+          cp demo/demo.gif docs/assets/demo.gif
+          cp demo/demo.mp4 docs/assets/demo.mp4
+          git config user.name "Dairus Okoh"
+          git config user.email "dairusokoh@gmail.com"
+          git add docs/assets/demo.gif docs/assets/demo.mp4
+          git commit -m "Update the demo recording" || exit 0
+          git push
