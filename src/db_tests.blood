@@ -130,3 +130,66 @@ test "a changed secret makes new api keys" {
         }
     }
 }
+
+test "wrong passwords are limited and the limit runs out" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            sql.exec_script(LIMITS_SCHEMA)?
+            for _i in 0..9 {
+                login_failed("a@b.c", "1.1.1.1", 1000)?
+            }
+            assert limit_login("a@b.c", "1.1.1.1", 1000)?.is_none()
+            login_failed("a@b.c", "1.1.1.1", 1000)?
+            let .Some(f) = limit_login("a@b.c", "1.1.1.1", 1100)? else {
+                assert false
+                return
+            }
+            assert f.status == 429
+            assert f.retry_after == 800
+            assert limit_login("a@b.c", "2.2.2.2", 1100)?.is_none()
+            assert limit_login("other@b.c", "1.1.1.1", 1100)?.is_none()
+            assert limit_login("a@b.c", "1.1.1.1", 1900)?.is_none()
+            login_failed("x@b.c", "", 1900)?
+            assert sql.scalar<i64>("SELECT count(*) FROM _auth_attempts WHERE resets_at <= 1900", [])? == 0
+        }
+    }
+}
+
+test "guesses from many addresses are limited, even when the owner logs in" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            sql.exec_script(LIMITS_SCHEMA)?
+            for i in 0..50 {
+                assert limit_login("a@b.c", "ip$i", 1000)?.is_none()
+                login_failed("a@b.c", "ip$i", 1000)?
+                login_worked("a@b.c", "home")?
+            }
+            assert limit_login("a@b.c", "new", 1000)?.is_some()
+        }
+    }
+}
+
+test "a right password clears only that visitor's count" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            sql.exec_script(LIMITS_SCHEMA)?
+            for _i in 0..10 {
+                login_failed("a@b.c", "home", 1000)?
+                login_failed("a@b.c", "away", 1000)?
+            }
+            login_worked("a@b.c", "home")?
+            assert limit_login("a@b.c", "home", 1000)?.is_none()
+            assert limit_login("a@b.c", "away", 1000)?.is_some()
+        }
+    }
+}
+
+test "the address comes from the last proxy entry" {
+    assert client_ip("") == ""
+    assert client_ip("1.2.3.4") == "1.2.3.4"
+    assert client_ip("9.9.9.9, 1.2.3.4") == "1.2.3.4"
+    assert client_ip("1.2.3.4:5678") == "1.2.3.4"
+    assert client_ip("2001:db8:1:2:3:4:5:6") == client_ip("2001:db8:1:2:9:9:9:9")
+    assert client_ip("2001:db8::1") == "2001:db8:"
+    assert client_ip("::ffff:1.2.3.4") == "::ffff:1.2.3.4"
+}

@@ -1,6 +1,6 @@
 namespace supablood
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.1.2"
 
 /// Runs schema.sql from the current folder, if it is there.
 pub fn run_schema_file() needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, std.Malformed } {
@@ -36,6 +36,7 @@ pub fn main() -> u8 {
             provide { crypto.Unaudited } {
                 provide { sql.sqlite.Open("supablood.db", .{}) } {
                     sql.exec_script(AUTH_SCHEMA)?
+                    sql.exec_script(LIMITS_SCHEMA)?
                     run_schema_file()?
                     sql.exec_script(RT_SCHEMA)?
                     sql.exec_script(STORAGE_SCHEMA)?

@@ -129,7 +129,12 @@ pub struct AuthFail {
     pub status: u16
     pub code: str
     pub msg: str
+    /// Seconds until it is worth trying again, for status 429.
+    pub retry_after: i64 = 0
 }
+
+/// The longest an email address can be.
+pub const EMAIL_MAX: u64 = 320
 
 pub const AUTH_SCHEMA: str = "CREATE TABLE IF NOT EXISTS _supablood_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS _auth_users(id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, salt TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS _auth_refresh(token TEXT PRIMARY KEY, user_id TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS _auth_user_meta(user_id TEXT PRIMARY KEY, data TEXT NOT NULL)"
 
@@ -294,16 +299,19 @@ priv fn fail_auth(status: u16, code: str, msg: str) -> AuthFail {
     AuthFail { status, code: code.clone(), msg: msg.clone() }
 }
 
-pub fn signup(keys: Keys, body: PasswordBody) -> Result<SessionJson, AuthFail>
+pub fn signup(keys: Keys, body: PasswordBody, ip: str) -> Result<SessionJson, AuthFail>
     needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
     fails { sql.Error, Oops }
 {
     let email: str = std.text.ascii_lower_str(body.email.trim())
-    if email.len() < 3 || !email.contains("@") {
+    if email.len() < 3 || email.len() > EMAIL_MAX || !email.contains("@") {
         return .Err(fail_auth(400, "validation_failed", "Unable to validate email address: invalid format"))
     }
     if body.password.len() < 6 {
         return .Err(fail_auth(422, "weak_password", "Password should be at least 6 characters."))
+    }
+    if limit_ip(ip, now_s())? is .Some(f) {
+        return .Err(f)
     }
     if find_user_by_email(email)? is .Some(_) {
         return .Err(fail_auth(422, "user_already_exists", "User already registered"))
@@ -323,18 +331,31 @@ pub fn signup(keys: Keys, body: PasswordBody) -> Result<SessionJson, AuthFail>
     .Ok(new_session(keys, u)?)
 }
 
-pub fn password_login(keys: Keys, body: PasswordBody) -> Result<SessionJson, AuthFail>
+pub fn password_login(keys: Keys, body: PasswordBody, ip: str) -> Result<SessionJson, AuthFail>
     needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
     fails { sql.Error, Oops }
 {
     let email: str = std.text.ascii_lower_str(body.email.trim())
+    if email.len() > EMAIL_MAX {
+        return .Err(fail_auth(400, "invalid_credentials", "Invalid login credentials"))
+    }
+    let now: i64 = now_s()
+    if limit_login(email, ip, now)? is .Some(f) {
+        return .Err(f)
+    }
+    if limit_ip(ip, now)? is .Some(f) {
+        return .Err(f)
+    }
     let .Some(u) = find_user_by_email(email)? else {
+        login_failed(email, ip, now)?
         return .Err(fail_auth(400, "invalid_credentials", "Invalid login credentials"))
     }
     let hash: str = hash_password(body.password, u.salt)?
     if hash != u.password_hash {
+        login_failed(email, ip, now)?
         return .Err(fail_auth(400, "invalid_credentials", "Invalid login credentials"))
     }
+    login_worked(email, ip)?
     let _ = sql.exec("UPDATE _auth_users SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?", [sql.text(u.id)])?
     .Ok(new_session(keys, u)?)
 }

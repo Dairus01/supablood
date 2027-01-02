@@ -54,6 +54,15 @@ insert = "auth.role() = 'authenticated'"
 - The `service_role` key skips every rule. Keep it on your server.
 - Columns left out of an insert count as NULL when the rule is checked, so send the owner column yourself (for example `user_id`).
 
+## Login limits
+
+Too many tries get status `429` with a `Retry-After` header:
+
+- 10 wrong passwords for one account from one visitor in 15 minutes, or 50 from everywhere.
+- 30 logins and sign ups from one address in 5 minutes.
+
+Supablood only listens on `127.0.0.1`, so it learns a visitor's address from the `X-Forwarded-For` header of your reverse proxy. Make sure the proxy sets it (in nginx: `proxy_set_header X-Forwarded-For $remote_addr;`). Without it the second limit is off, and all visitors share the 10 tries for an account.
+
 ## Realtime
 
 Subscribe the normal supabase-js way. Open the page in two tabs and a change in one shows up in the other:
@@ -112,7 +121,7 @@ None yet. When they come, they will compare download size, number of processes, 
 You need Blood on Linux (x86-64 or arm64) or macOS on Apple Silicon. Blood on Windows is experimental, so on Windows use WSL2 with Ubuntu.
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.30/tools/install/install.sh && sh install.sh --version 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
 git clone https://github.com/Dairus01/supablood && cd supablood
 blood pkg lock

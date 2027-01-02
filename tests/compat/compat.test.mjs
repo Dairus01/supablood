@@ -251,6 +251,42 @@ test("rest: upsert on the primary key, and a duplicate gives 409", async () => {
   assert.equal(dup.error.code, "23505");
 });
 
+// Each visitor below has its own made up address, as a reverse proxy would report it.
+const from = (ip) => createClient(url, key, { ...opts, global: { headers: { "x-forwarded-for": ip } } });
+const octet = () => Math.floor(Math.random() * 250) + 1;
+const someIp = () => `10.${octet()}.${octet()}.${octet()}`;
+
+test("auth: guessing a password is stopped, and only for the guesser", async () => {
+  const email = `guess${stamp}@example.com`;
+  const attacker = from(someIp());
+  const owner = from(someIp());
+  assert.equal((await owner.auth.signUp({ email, password })).error, null);
+  for (let i = 0; i < 10; i++) {
+    const r = await attacker.auth.signInWithPassword({ email, password: `wrong-${i}` });
+    assert.equal(r.error?.code, "invalid_credentials");
+  }
+  const stopped = await attacker.auth.signInWithPassword({ email, password });
+  assert.equal(stopped.error?.status, 429, "even the right password is refused now");
+  assert.equal(stopped.error.code, "over_request_rate_limit");
+  const raw = await fetch(`${url}/auth/v1/token?grant_type=password`, {
+    method: "POST",
+    headers: { apikey: key, "x-forwarded-for": "10.0.0.1", "content-type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  assert.equal(raw.status, 200, "another visitor is not affected");
+  assert.equal((await owner.auth.signInWithPassword({ email, password })).error, null, "the owner can still log in");
+});
+
+test("auth: one address cannot try many accounts", async () => {
+  const c = from(someIp());
+  const codes = [];
+  for (let i = 0; i < 31; i++) {
+    codes.push((await c.auth.signInWithPassword({ email: `nobody${i}-${stamp}@example.com`, password })).error.status);
+  }
+  assert.deepEqual(codes, [...Array(30).fill(400), 429]);
+  assert.equal((await c.auth.signUp({ email: `late${stamp}@example.com`, password })).error?.status, 429);
+});
+
 test("auth: user metadata and identities are kept", async () => {
   const c = createClient(url, key, opts);
   const up = await c.auth.signUp({ email: `meta${stamp}@example.com`, password, options: { data: { name: "Zoë", age: 7 } } });

@@ -1,0 +1,102 @@
+/// Limits on login and sign up, so passwords cannot be guessed at full speed. Counts live in the
+/// database, so a restart does not reset them. A refused attempt never reaches the slow password
+/// hash, which would hold up every other request.
+namespace supablood
+
+pub const LIMITS_SCHEMA: str = "CREATE TABLE IF NOT EXISTS _auth_attempts(key TEXT PRIMARY KEY, n INTEGER NOT NULL, resets_at INTEGER NOT NULL)"
+
+/// Wrong passwords for one account from one address, in `FAIL_WINDOW` seconds.
+pub const FAIL_MAX: i64 = 10
+
+/// Wrong passwords for one account from everywhere. Higher, so a stranger cannot easily lock
+/// the real user out.
+pub const FAIL_ALL_MAX: i64 = 50
+pub const FAIL_WINDOW: i64 = 900
+
+/// Logins and sign ups from one address, in `IP_WINDOW` seconds.
+pub const IP_MAX: i64 = 30
+pub const IP_WINDOW: i64 = 300
+
+/// The visitor's address as the reverse proxy reports it, or "" when there is none. The server
+/// only listens on 127.0.0.1, so the socket address says nothing. The last entry is the one the
+/// nearest proxy added; earlier ones can be made up by the visitor.
+pub fn client_ip(forwarded: str) -> str {
+    let parts: Vec<str> = forwarded.split(",")
+    if parts.len() == 0 {
+        return ""
+    }
+    let ip: str = parts[parts.len() - 1].trim()
+    if ip.len() > 64 {
+        return ""
+    }
+    let groups: Vec<str> = ip.split(":")
+    if groups.len() == 2 {
+        // 1.2.3.4:5678
+        return groups[0].clone()
+    }
+    if groups.len() < 2 || ip.starts_with(":") {
+        return ip.clone()
+    }
+    // One IPv6 visitor usually owns a whole /64, so count the first four groups together.
+    let out: str = ""
+    for i in 0..4 {
+        if i >= groups.len() || groups[i].len() == 0 {
+            break
+        }
+        out.push(groups[i])
+        out.push(":")
+    }
+    out
+}
+
+/// Seconds until `key` may try again, or 0 when it may try now.
+pub fn wait_for(key: str, max: i64, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<i64>("SELECT resets_at - ? FROM _auth_attempts WHERE key = ? AND n >= ? AND resets_at > ?", [sql.int(now), sql.text(key), sql.int(max), sql.int(now)])? ?? 0
+}
+
+/// Counts one attempt for `key`, and clears counts that have run out.
+pub fn count_attempt(key: str, window: i64, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM _auth_attempts WHERE resets_at <= ?", [sql.int(now)])?
+    let _ = sql.exec("INSERT INTO _auth_attempts(key, n, resets_at) VALUES(?, 1, ?) ON CONFLICT(key) DO UPDATE SET n = n + 1", [sql.text(key), sql.int(now + window)])?
+}
+
+priv fn too_many(wait: i64) -> AuthFail {
+    AuthFail { status: 429, code: "over_request_rate_limit", msg: "Request rate limit reached", retry_after: wait }
+}
+
+/// Counts a login or sign up against the visitor's address. Refuses it when there were too many.
+pub fn limit_ip(ip: str, now: i64) -> Option<AuthFail> needs { sql.Db } fails { sql.Error } {
+    if ip.len() == 0 {
+        return .None
+    }
+    let key: str = "ip $ip"
+    let wait: i64 = wait_for(key, IP_MAX, now)?
+    if wait > 0 {
+        return .Some(too_many(wait))
+    }
+    count_attempt(key, IP_WINDOW, now)?
+    .None
+}
+
+/// Refuses a login when the account had too many wrong passwords. It answers the same for an
+/// email nobody uses, so it does not tell which accounts exist.
+pub fn limit_login(email: str, ip: str, now: i64) -> Option<AuthFail> needs { sql.Db } fails { sql.Error } {
+    let here: i64 = wait_for("login $ip $email", FAIL_MAX, now)?
+    let all: i64 = wait_for("account $email", FAIL_ALL_MAX, now)?
+    let wait: i64 = if here > all { here } else { all }
+    if wait > 0 {
+        return .Some(too_many(wait))
+    }
+    .None
+}
+
+pub fn login_failed(email: str, ip: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    count_attempt("login $ip $email", FAIL_WINDOW, now)?
+    count_attempt("account $email", FAIL_WINDOW, now)?
+}
+
+/// A right password clears that visitor's own count, but not the count for the whole account:
+/// otherwise each real login would hand an attacker a fresh set of guesses.
+pub fn login_worked(email: str, ip: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM _auth_attempts WHERE key = ?", [sql.text("login $ip $email")])?
+}

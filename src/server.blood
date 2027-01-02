@@ -86,7 +86,7 @@ pub fn add_cors(move r: http.Response) -> http.Response {
     r.with_header("Access-Control-Allow-Origin", "*")
         .with_header("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
         .with_header("Access-Control-Allow-Headers", "authorization, apikey, content-type, prefer, accept, accept-profile, content-profile, range, x-client-info, x-supabase-api-version, x-upsert, cache-control, x-metadata, content-encoding")
-        .with_header("Access-Control-Expose-Headers", "Content-Range, Content-Location, Content-Type, Content-Length, ETag")
+        .with_header("Access-Control-Expose-Headers", "Content-Range, Content-Location, Content-Type, Content-Length, ETag, Retry-After")
 }
 
 /// A PostgREST style error body.
@@ -96,7 +96,11 @@ pub fn rest_error(status: u16, code: str, message: str) -> http.Response {
 }
 
 pub fn auth_error(f: AuthFail) -> http.Response {
-    json_response(f.status, std.json.encode(AuthError { code: f.status, error_code: f.code.clone(), msg: f.msg.clone() }))
+    let r: http.Response = json_response(f.status, std.json.encode(AuthError { code: f.status, error_code: f.code.clone(), msg: f.msg.clone() }))
+    if f.retry_after > 0 {
+        return r.with_header("Retry-After", "${f.retry_after}")
+    }
+    r
 }
 
 /// Works out the caller from the `apikey` and `Authorization` headers.
@@ -418,12 +422,13 @@ pub fn handle_auth(keys: Keys, req: http.Request, caller: Caller, route: u32) ->
     needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
     fails { sql.Error, Oops }
 {
+    let ip: str = client_ip(req.header("x-forwarded-for") ?? "")
     match route {
         6 => {
             let body: PasswordBody = std.json.decode_bytes<PasswordBody>(req.body_bytes()) catch {
                 _ => return auth_error(AuthFail { status: 400, code: "bad_json", msg: "Could not read the request body" }),
             }
-            match signup(keys, body)? {
+            match signup(keys, body, ip)? {
                 .Ok(s) => json_response(200, std.json.encode(s)),
                 .Err(f) => auth_error(f),
             }
@@ -435,7 +440,7 @@ pub fn handle_auth(keys: Keys, req: http.Request, caller: Caller, route: u32) ->
                 let body: PasswordBody = std.json.decode_bytes<PasswordBody>(req.body_bytes()) catch {
                     _ => return auth_error(AuthFail { status: 400, code: "bad_json", msg: "Could not read the request body" }),
                 }
-                return match password_login(keys, body)? {
+                return match password_login(keys, body, ip)? {
                     .Ok(s) => json_response(200, std.json.encode(s)),
                     .Err(f) => auth_error(f),
                 }

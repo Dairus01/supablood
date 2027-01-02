@@ -1,22 +1,14 @@
-A security release. Please update: on v0.1.0, anyone with the public anon key can stop the server.
+Login limits, so passwords cannot be guessed at full speed.
 
-Security fixes:
+- 10 wrong passwords for one account from one visitor in 15 minutes, or 50 from everywhere
+- 30 logins and sign ups from one address in 5 minutes
+- Refused attempts get status `429` with a `Retry-After` header, and no longer slow the server down for others
 
-- A badly formed realtime message no longer stops the server
-- `auth.uid()` is NULL when nobody is logged in, so rules like `auth.uid() IS NOT NULL` keep the anon key out
-- Rows are checked as they are stored, so a number sent as text cannot get around a rule
+**Behind a reverse proxy, make sure it sets `X-Forwarded-For`** (in nginx: `proxy_set_header X-Forwarded-For $remote_addr;`). Without it the address limit is off, and all visitors share the 10 tries for an account.
 
-Other fixes:
+Still on v0.1.0? Update now: anyone with the public anon key can stop that version. See the v0.1.1 notes.
 
-- A failed `.single()` update or delete changes nothing
-- `.eq()` finds text like `007`, and `.like()` respects case
-- `upsert()` works on the primary key, and duplicates return 409
-- `BOOLEAN` columns return `true` and `false`
-- Changing `SUPABLOOD_JWT_SECRET` makes new API keys
-- User metadata and identities are saved at sign up
-- Folders with accents list correctly, and a file's ETag changes when the file does
-
-To update, stop the server, replace the program and start it again. Your `supablood.db` keeps working. `BOOLEAN` columns used to come back as `1` and `0`, so check any code that relied on that.
+To update, stop the server, replace the program and start it again. Your `supablood.db` keeps working.
 
 The Linux x86_64 build is tested with the real `supabase-js` client. The arm64 and Mac builds are checked to start and answer.
 
