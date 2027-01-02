@@ -22,6 +22,15 @@ cp .env.example .env
 # Fresh secrets, the way Supabase's own setup.sh makes them
 sh utils/generate-keys.sh --update-env >/dev/null
 SB_ANON=$(sed -n 's/^ANON_KEY=//p' .env)
+# The pooler raises its open file limit on start, which CI runners only allow when Docker grants it
+cat > docker-compose.override.yml <<'YML'
+services:
+  supavisor:
+    ulimits:
+      nofile:
+        soft: 100000
+        hard: 100000
+YML
 SB_COMMIT=$(git rev-parse --short HEAD)
 docker compose pull -q
 SB_SIZE=$(docker compose config --images | sort -u | xargs docker image inspect --format '{{.Size}}' | awk '{s+=$1} END {print s}' | mb)
