@@ -9,8 +9,9 @@ pub const RT_SCHEMA: str = "CREATE TABLE IF NOT EXISTS _realtime_changes (id INT
 /// The route id of `/realtime/v1/websocket`, after the REST and auth routes.
 pub const WS_ROUTE: u32 = 100
 
-/// Reads one Phoenix message, in the 2.0.0 array form or the 1.0.0 object form.
-pub const MSG_SQL: str = "SELECT CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[0]') ELSE json_extract(m, '$.join_ref') END AS TEXT) AS join_ref, CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[1]') ELSE json_extract(m, '$.ref') END AS TEXT) AS msg_ref, coalesce(CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[2]') ELSE json_extract(m, '$.topic') END AS TEXT), '') AS topic, coalesce(CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[3]') ELSE json_extract(m, '$.event') END AS TEXT), '') AS event, coalesce(json(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[4]') ELSE json_extract(m, '$.payload') END), '{}') AS payload FROM (SELECT ? AS m) WHERE json_valid(m)"
+/// Reads one Phoenix message, in the 2.0.0 array form or the 1.0.0 object form. Anyone with the
+/// anon key can send these, so a payload that is not an object reads as `{}`, never as an error.
+pub const MSG_SQL: str = "SELECT CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[0]') ELSE json_extract(m, '$.join_ref') END AS TEXT) AS join_ref, CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[1]') ELSE json_extract(m, '$.ref') END AS TEXT) AS msg_ref, coalesce(CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[2]') ELSE json_extract(m, '$.topic') END AS TEXT), '') AS topic, coalesce(CAST(CASE WHEN json_type(m) = 'array' THEN json_extract(m, '$[3]') ELSE json_extract(m, '$.event') END AS TEXT), '') AS event, CASE WHEN json_type(m, '$[4]') = 'object' THEN json_extract(m, '$[4]') WHEN json_type(m, '$.payload') = 'object' THEN json_extract(m, '$.payload') ELSE '{}' END AS payload FROM (SELECT ? AS m) WHERE json_valid(m)"
 
 @derive(sql.Row)
 pub struct ChangeRow {
@@ -85,9 +86,9 @@ pub fn install_triggers() needs { sql.Db } fails { sql.Error } {
         if !is_ident(t) {
             continue
         }
-        let cols: Vec<str> = table_columns(t)?
-        let new_obj: str = row_object("NEW", cols)
-        let old_obj: str = row_object("OLD", cols)
+        let info: TableInfo = table_info(t)?
+        let new_obj: str = row_object("NEW", info.cols, info.bools)
+        let old_obj: str = row_object("OLD", info.cols, info.bools)
         let lit: str = sql_lit(t)
         let ti: str = qi("_rt_${t}_i")
         let tu: str = qi("_rt_${t}_u")
@@ -103,13 +104,14 @@ pub fn install_triggers() needs { sql.Db } fails { sql.Error } {
 }
 
 /// `json_object('a', NEW."a", ...)` for a trigger.
-pub fn row_object(side: str, cols: [str]) -> str {
+pub fn row_object(side: str, cols: [str], bools: [str]) -> str {
     let s: str = "json_object("
     for i in 0..cols.len() {
         if i > 0 {
             s.push(", ")
         }
-        s.push("${sql_lit(cols[i])}, ${side}.${qi(cols[i])}")
+        let c: str = json_col("${side}.${qi(cols[i])}", has_str(bools, cols[i]))
+        s.push("${sql_lit(cols[i])}, $c")
     }
     s.push(")")
     s
@@ -148,6 +150,9 @@ pub fn ws_reply(mut c: WsConn, m: MsgRow, response: str) needs { std.sys.Net } {
     ws_send(mut c, text)
 }
 
+/// Reads the changes a `phx_join` payload asks for. Entries that are not objects are skipped.
+pub const SUBS_SQL: str = "SELECT coalesce(CAST(json_extract(value, '$.event') AS TEXT), '*') AS event, coalesce(CAST(json_extract(value, '$.table') AS TEXT), '') AS tbl, coalesce(CAST(json_extract(value, '$.filter') AS TEXT), '') AS filter, coalesce(CAST(json_extract(value, '$.schema') AS TEXT), '') AS schema FROM (SELECT key AS k, CASE WHEN type = 'object' THEN value ELSE NULL END AS value FROM json_each(?, '$.config.postgres_changes')) WHERE value IS NOT NULL ORDER BY k"
+
 /// The caller named by an access token, or `.None` when the token is not valid.
 pub fn caller_of_token(keys: Keys, token: str) -> Option<Caller> needs { crypto.Crypto, std.sys.Clock } {
     let claims: TokenClaims = verify_token(keys.secret, token, now_s()) catch {
@@ -176,7 +181,7 @@ pub fn on_message(mut c: WsConn, text: str, keys: Keys, mut next_sub: i64) needs
             }
         }
         drop_topic(mut c, m.topic)
-        let rows: Vec<SubRow> = sql.query_as<SubRow>("SELECT coalesce(CAST(json_extract(value, '$.event') AS TEXT), '*') AS event, coalesce(CAST(json_extract(value, '$.table') AS TEXT), '') AS tbl, coalesce(CAST(json_extract(value, '$.filter') AS TEXT), '') AS filter, coalesce(CAST(json_extract(value, '$.schema') AS TEXT), '') AS schema FROM json_each(?, '$.config.postgres_changes') ORDER BY key", [sql.text(m.payload)])?
+        let rows: Vec<SubRow> = sql.query_as<SubRow>(SUBS_SQL, [sql.text(m.payload)])?
         let jref: str = match m.join_ref {
             .Some(j) => j.clone(),
             .None => "",
@@ -279,7 +284,7 @@ pub fn pump(mut c: WsConn, keys: Keys, mut next_sub: i64) needs { sql.Db, crypto
 }
 
 /// Whether `caller` may see `row` of `table`, and whether it passes the channel's filter.
-pub fn visible(rules: [Rule], caller: Caller, table: str, op: str, row: str, filter: str, cols: [str]) -> bool needs { sql.Db } fails { sql.Error } {
+pub fn visible(rules: [Rule], caller: Caller, table: str, op: str, row: str, filter: str, info: TableInfo) -> bool needs { sql.Db } fails { sql.Error } {
     let guard: str = guard_for(rules, table, "select", caller)
     if guard == "0" {
         return false
@@ -287,6 +292,7 @@ pub fn visible(rules: [Rule], caller: Caller, table: str, op: str, row: str, fil
     if op == "DELETE" {
         return true
     }
+    let cols: Vec<str> = info.cols.clone()
     let filters: Vec<Filter> = []
     if filter.len() > 0 {
         let eq: u64 = filter.find("=") catch {
@@ -300,6 +306,7 @@ pub fn visible(rules: [Rule], caller: Caller, table: str, op: str, row: str, fil
         let f: Filter = parse_filter(col, raw) catch {
             _ => return false,
         }
+        f.is_text = has_str(info.texts, col)
         filters.push(f)
     }
     if guard.len() == 0 && filters.len() == 0 {
@@ -333,7 +340,8 @@ pub fn key_part(row: str, cols: [str]) -> str needs { sql.Db } fails { sql.Error
 
 /// Sends one change to every socket with a channel that wants it.
 pub fn broadcast(mut conns: Vec<WsConn>, ch: ChangeRow, rules: [Rule]) needs { sql.Db, std.sys.Net } fails { sql.Error } {
-    let cols: Vec<str> = table_columns(ch.tbl)?
+    let info: TableInfo = table_info(ch.tbl)?
+    let cols: Vec<str> = info.cols.clone()
     let columns: str = "["
     for i in 0..cols.len() {
         if i > 0 {
@@ -359,7 +367,9 @@ pub fn broadcast(mut conns: Vec<WsConn>, ch: ChangeRow, rules: [Rule]) needs { s
             if !table_ok || !event_ok {
                 continue
             }
-            if !visible(rules, conns[i].caller, ch.tbl, ch.op, shown_row, s.filter, cols)? {
+            // A rule that fails to run hides the row. It must not stop the server.
+            let seen: bool = visible(rules, conns[i].caller, ch.tbl, ch.op, shown_row, s.filter, info) ?? false
+            if !seen {
                 continue
             }
             topics.push(s.topic.clone())
@@ -452,18 +462,23 @@ pub fn serve_realtime(port: u16, keys: Keys, rules: [Rule], inbox: std.sync.Shar
         }
 
         for i in 0..conns.len() {
-            pump(mut conns[i], keys, mut next_sub)?
+            // One client's trouble closes that client's socket and nothing else.
+            if (try pump(mut conns[i], keys, mut next_sub)) is .Err(_) {
+                conns[i].dead = true
+            }
         }
 
-        let changes: Vec<ChangeRow> = sql.query_as<ChangeRow>("SELECT id, tbl, op, new_row, old_row, at FROM _realtime_changes WHERE id > ? ORDER BY id LIMIT 500", [sql.int(last)])?
+        // A failed read or send is tried again on the next turn, so it never ends the loop.
+        let none: Vec<ChangeRow> = []
+        let changes: Vec<ChangeRow> = sql.query_as<ChangeRow>("SELECT id, tbl, op, new_row, old_row, at FROM _realtime_changes WHERE id > ? ORDER BY id LIMIT 500", [sql.int(last)]) ?? none
         for ch in changes {
             last = ch.id
             if conns.len() > 0 {
-                broadcast(mut conns, ch, rules)?
+                let _ = try broadcast(mut conns, ch, rules)
             }
         }
         if changes.len() > 0 {
-            let _ = sql.exec("DELETE FROM _realtime_changes WHERE id <= ?", [sql.int(last)])?
+            let _ = try sql.exec("DELETE FROM _realtime_changes WHERE id <= ?", [sql.int(last)])
         }
 
         let i: u64 = conns.len()

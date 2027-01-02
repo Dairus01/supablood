@@ -1,0 +1,132 @@
+/// Tests that run the real SQL against an in-memory database.
+namespace supablood
+
+priv fn read_msg(text: str) -> Option<MsgRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<MsgRow>(MSG_SQL, [sql.text(text)])?
+}
+
+priv fn subs_in(payload: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<SubRow> = sql.query_as<SubRow>(SUBS_SQL, [sql.text(payload)])?
+    rows.len()
+}
+
+test "a realtime message with an odd payload is read, not an error" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            for p in ["\"hello\"", "5", "null", "true", "[1]", "\"{\""] {
+                let .Some(m) = read_msg("[null,\"1\",\"t\",\"phx_join\",$p]")? else {
+                    assert false
+                    return
+                }
+                assert m.payload == "{}"
+                assert m.event == "phx_join"
+                let .Some(o) = read_msg("{\"topic\":\"t\",\"event\":\"x\",\"payload\":$p}")? else {
+                    assert false
+                    return
+                }
+                assert o.payload == "{}"
+            }
+            assert read_msg("not json")?.is_none()
+            assert read_msg("7")?.is_some()
+            let .Some(good) = read_msg("[\"1\",\"2\",\"t\",\"e\",{\"access_token\":\"x\"}]")? else {
+                assert false
+                return
+            }
+            assert good.payload == "{\"access_token\":\"x\"}"
+        }
+    }
+}
+
+test "odd postgres_changes entries are skipped" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            assert subs_in("{\"config\":{\"postgres_changes\":[\"x\",1,null,[2],{\"table\":\"todos\"}]}}")? == 1
+            assert subs_in("{\"config\":{\"postgres_changes\":\"x\"}}")? == 0
+            assert subs_in("{\"config\":5}")? == 0
+            assert subs_in("{}")? == 0
+        }
+    }
+}
+
+test "a number sent as text cannot get around a number rule" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            sql.exec_script("CREATE TABLE t(id INTEGER PRIMARY KEY, level INTEGER)")?
+            let check: str = "coalesce((level > 5), 0)"
+            let bad: Built = build_insert("t", ["level"], ["id"], [], ["id"], "[{\"level\":\"1\"}]", [], false, false)
+            let stopped: bool = try {
+                let _ = run_write(bad, "t", ["id"], check, false)?
+                false
+            } catch {
+                WriteStop { denied } => denied,
+                _ => false,
+            }
+            assert stopped
+            assert sql.scalar<i64>("SELECT count(*) FROM t", [])? == 0
+            let good: Built = build_insert("t", ["level"], ["id"], [], ["id"], "[{\"level\":\"9\"}]", [], false, false)
+            assert run_write(good, "t", ["id"], check, false)?.len() == 1
+        }
+    }
+}
+
+test "a rule may look at another table" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            sql.exec_script("CREATE TABLE team(uid TEXT); INSERT INTO team VALUES ('u1'); CREATE TABLE t(id INTEGER PRIMARY KEY, owner TEXT)")?
+            let check: str = "coalesce((owner IN (SELECT uid FROM team)), 0)"
+            let good: Built = build_insert("t", ["owner"], ["id"], [], ["id"], "[{\"owner\":\"u1\"}]", [], false, false)
+            assert run_write(good, "t", ["id"], check, false)?.len() == 1
+        }
+    }
+}
+
+test "tables with no key or a key of two columns are checked too" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            sql.exec_script("CREATE TABLE a(n INTEGER); CREATE TABLE b(x TEXT, y INTEGER, n INTEGER, PRIMARY KEY (x, y))")?
+            let check: str = "coalesce((n > 5), 0)"
+            let one: Vec<str> = row_keys(table_info("a")?)
+            assert one == ["rowid"]
+            let two: Vec<str> = row_keys(table_info("b")?)
+            assert two == ["x", "y"]
+            let a: Built = build_insert("a", ["n"], ["n"], [], one, "[{\"n\":6},{\"n\":7}]", [], false, false)
+            assert run_write(a, "a", one, check, false)?.len() == 2
+            let b: Built = build_insert("b", ["x", "y", "n"], ["n"], [], two, "[{\"x\":\"p\",\"y\":1,\"n\":6},{\"x\":\"p\",\"y\":2,\"n\":7}]", [], false, false)
+            assert run_write(b, "b", two, check, false)?.len() == 2
+            let merge: Built = build_insert("b", ["x", "y", "n"], ["n"], [], two, "[{\"x\":\"p\",\"y\":1,\"n\":\"2\"}]", two, true, false)
+            // A number sent as text still finds the row it would overwrite.
+            assert count_of(build_conflict_check("b", two, "[{\"x\":\"p\",\"y\":\"1\"}]", "0"))? == 1
+            assert count_of(build_conflict_check("b", ["y"], "[{\"y\":\"1\"}]", "0"))? == 1
+            let r: Option<Vec<str>> = try run_write(merge, "b", two, check, false)
+            assert r.is_none()
+            assert sql.scalar<i64>("SELECT n FROM b WHERE y = 1", [])? == 6
+        }
+    }
+}
+
+test "booleans come back as true and false, and types are known" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            sql.exec_script("CREATE TABLE t(id INTEGER PRIMARY KEY, done BOOLEAN, code VARCHAR(9)); INSERT INTO t VALUES (1, 1, '007'), (2, 0, NULL), (3, NULL, NULL)")?
+            let info: TableInfo = table_info("t")?
+            assert info.cols.len() == 3
+            assert info.bools == ["done"]
+            assert info.texts == ["code"]
+            assert info.keys == ["id"]
+            let rows: Vec<str> = run_rows(build_select("t", ["done"], info.bools, Plan {}, ""))?
+            assert json_array(rows) == "[{\"done\":true},{\"done\":false},{\"done\":null}]"
+        }
+    }
+}
+
+test "a changed secret makes new api keys" {
+    provide { std.sys.Host } {
+        provide { crypto.Unaudited, sql.sqlite.Memory } {
+            sql.exec_script(AUTH_SCHEMA)?
+            let now: i64 = now_s()
+            let a: str = api_key("anon_key", "anon", "0123456789abcdef0123456789abcdef", now)?
+            assert api_key("anon_key", "anon", "0123456789abcdef0123456789abcdef", now)? == a
+            assert api_key("anon_key", "anon", "another-secret-another-secret-12", now)? != a
+        }
+    }
+}

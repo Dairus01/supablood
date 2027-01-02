@@ -21,9 +21,7 @@ Supablood answers the same HTTP APIs from one program and one SQLite file (using
 +const supabase = createClient("http://localhost:54321", "<anon key Supablood prints>")
 ```
 
-## Quickstart (once the first release is out)
-
-Until then, build it from source (see below).
+## Quickstart
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dairus01/supablood/main/install.sh | sh
@@ -34,7 +32,7 @@ On first start it creates `supablood.db`, runs `schema.sql` if one is in the fol
 
 ## Row level security
 
-Rules live in `policies.toml`, next to `supablood.db`. Each rule is a SQL expression, and `auth.uid()` is the logged in user's id:
+Rules live in `policies.toml`, next to `supablood.db`. Each rule is a SQL expression, and `auth.uid()` is the logged in user's id, or NULL when nobody is logged in:
 
 ```toml
 # Each user sees and changes only their own todos.
@@ -52,7 +50,7 @@ insert = "auth.role() = 'authenticated'"
 
 - A table or action with no rule is denied, like a Supabase table with row level security on and no policy.
 - `all` covers every action that has no rule of its own.
-- An insert or update that would leave a row breaking the rule fails with error `42501`, and an upsert cannot overwrite a row the caller may not update.
+- An insert or update that would leave a row breaking the rule, as it is stored, is undone and fails with error `42501`, and an upsert cannot overwrite a row the caller may not update.
 - The `service_role` key skips every rule. Keep it on your server.
 - Columns left out of an insert count as NULL when the rule is checked, so send the owner column yourself (for example `user_id`).
 
@@ -68,7 +66,7 @@ supabase
 ```
 
 - Every table in `schema.sql` sends insert, update and delete events. SQLite triggers record each change, and the server sends it within a few milliseconds.
-- Each subscriber only gets rows their `select` rule lets them see, the same rule REST uses.
+- Each subscriber only gets inserted and updated rows their `select` rule lets them see, the same rule REST uses. Delete events go to everyone who has a `select` rule for the table, with only the `id`, like Supabase.
 - `filter: "column=eq.value"` works, and so do `neq`, `gt`, `gte`, `lt` and `lte`.
 - Like Supabase's default, `old` on an update or delete holds only the `id`.
 

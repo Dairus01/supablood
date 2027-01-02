@@ -11,6 +11,48 @@ pub struct NameRow {
     pub name: str
 }
 
+/// A written row as JSON, and its key as a JSON object.
+@derive(sql.Row)
+pub struct WriteRow {
+    pub j: str
+    pub k: str
+}
+
+/// Why a write was undone: the rule refused a row, or `.single()` did not match one row.
+@derive(Eq, Show)
+pub struct WriteStop {
+    pub denied: bool
+}
+
+/// What we need to know about a table: its columns, and which are text, boolean or the key.
+pub struct TableInfo {
+    pub cols: Vec<str> = []
+    pub texts: Vec<str> = []
+    pub bools: Vec<str> = []
+    pub keys: Vec<str> = []
+}
+
+/// What finds a written row again: the primary key, or `rowid` for a table without one.
+pub fn row_keys(info: TableInfo) -> Vec<str> {
+    if info.keys.len() == 0 {
+        return ["rowid"]
+    }
+    info.keys.clone()
+}
+
+/// Whether a declared type holds text, by SQLite's own type affinity rules.
+pub fn is_text_type(decl: str) -> bool {
+    let t: str = std.text.ascii_lower_str(decl)
+    !t.contains("int") && (t.contains("char") || t.contains("clob") || t.contains("text"))
+}
+
+@derive(sql.Row)
+pub struct ColRow {
+    pub name: str
+    pub r#type: str
+    pub pk: i64
+}
+
 pub fn routes() -> Vec<http.Endpoint> {
     let out: Vec<http.Endpoint> = [
         http.get_route("/"),
@@ -74,13 +116,45 @@ pub fn caller_of(keys: Keys, req: http.Request) -> Option<Caller> needs { crypto
     .Some(Caller { role: claims.role.clone(), uid: claims.sub.clone() })
 }
 
-pub fn table_columns(table: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let rows: Vec<NameRow> = sql.query_as<NameRow>("PRAGMA table_info(${qi(table)})", [])?
-    let out: Vec<str> = []
-    for r in move rows {
-        out.push(r.name)
+/// Reads the columns of a table.
+pub fn table_info(table: str) -> TableInfo needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<ColRow> = sql.query_as<ColRow>("PRAGMA table_info(${qi(table)})", [])?
+    let out: TableInfo = TableInfo {}
+    for r in rows {
+        out.cols.push(r.name.clone())
+        if is_text_type(r.r#type) {
+            out.texts.push(r.name.clone())
+        }
+        if std.text.ascii_lower_str(r.r#type).starts_with("bool") {
+            out.bools.push(r.name.clone())
+        }
+        if r.pk > 0 {
+            out.keys.push(r.name.clone())
+        }
     }
     out
+}
+
+/// Whether `rows_json` is a JSON array that holds only objects.
+pub fn is_object_list(rows_json: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if sql.scalar<i64>("SELECT json_valid(?)", [sql.text(rows_json)])? == 0 {
+        return false
+    }
+    sql.scalar<i64>("SELECT count(*) FROM json_each(?) WHERE type <> 'object'", [sql.text(rows_json)])? == 0
+}
+
+/// A PostgREST style answer for a failed statement, without showing any SQL.
+pub fn sql_failure(e: sql.Error) -> http.Response {
+    if e is .UniqueViolation {
+        return rest_error(409, "23505", "duplicate key value violates unique constraint")
+    }
+    if e is .ForeignKeyViolation {
+        return rest_error(409, "23503", "insert or update violates foreign key constraint")
+    }
+    if e is .Constraint {
+        return rest_error(400, "23514", "a value is missing or breaks a constraint of the table")
+    }
+    rest_error(500, "XX000", std.text.show(e))
 }
 
 /// Body keys that are columns of the table, in column order.
@@ -108,13 +182,43 @@ pub fn run_rows(b: Built) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     out
 }
 
-pub fn run_returning(b: Built) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let rows: Vec<JRow> = sql.returning_all<JRow>(b.text, b.params)?
-    let out: Vec<str> = []
-    for r in move rows {
-        out.push(r.j)
+/// Runs a write and returns its rows. The whole write is undone unless every row, as it was
+/// stored, passes `check`, and when `single` is set and it did not touch exactly one row.
+/// An empty check always passes. `keys` are the columns the statement returns as `k`.
+pub fn run_write(b: Built, table: str, keys: [str], check: str, single: bool) -> Vec<str> needs { sql.Db } fails { sql.Error, WriteStop } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> Vec<str> {
+        let out: Vec<str> = []
+        let passed: i64 = provide { sql.InTx(tx.id()) } {
+            let found: Vec<str> = []
+            for r in sql.returning_all<WriteRow>(b.text, b.params)? {
+                out.push(r.j.clone())
+                found.push(r.k.clone())
+            }
+            if check.len() == 0 || found.len() == 0 {
+                found.len().to_i64()
+            } else {
+                count_of(build_written_check(table, keys, json_array(found), check))?
+            }
+        }
+        if passed != out.len().to_i64() {
+            fail WriteStop { denied: true }
+        }
+        if single && out.len() != 1 {
+            fail WriteStop { denied: false }
+        }
+        out
+    })?
+}
+
+pub fn write_refused(s: WriteStop, table: str) -> http.Response {
+    if s.denied {
+        return rls_denied(table)
     }
-    out
+    not_single()
+}
+
+pub fn not_single() -> http.Response {
+    rest_error(406, "PGRST116", "JSON object requested, multiple (or no) rows returned")
 }
 
 pub fn json_array(rows: [str]) -> str {
@@ -143,7 +247,7 @@ pub fn prefer_has(req: http.Request, word: str) -> bool {
 pub fn rows_response(req: http.Request, status: u16, rows: [str], total: Option<i64>) -> http.Response {
     if wants_single(req) {
         if rows.len() != 1 {
-            return rest_error(406, "PGRST116", "JSON object requested, multiple (or no) rows returned")
+            return not_single()
         }
         return json_response(status, rows[0].clone())
     }
@@ -170,7 +274,8 @@ pub fn handle_rest(req: http.Request, caller: Caller, rules: [Rule]) -> http.Res
     if !is_ident(table) || table.starts_with("_") {
         return rest_error(404, "PGRST205", "Could not find the table '$table'")
     }
-    let cols: Vec<str> = table_columns(table)?
+    let info: TableInfo = table_info(table)?
+    let cols: Vec<str> = info.cols.clone()
     if cols.len() == 0 {
         return rest_error(404, "PGRST205", "Could not find the table '$table'")
     }
@@ -179,9 +284,16 @@ pub fn handle_rest(req: http.Request, caller: Caller, rules: [Rule]) -> http.Res
     let plan: Plan = parse_plan(pairs) catch {
         e => return rest_error(400, "PGRST100", e.message),
     }
-    for f in plan.filters {
-        if !cols.contains(f.col) {
-            return rest_error(400, "42703", "column ${f.col} does not exist")
+    for i in 0..plan.filters.len() {
+        let col: str = plan.filters[i].col.clone()
+        if !cols.contains(col) {
+            return rest_error(400, "42703", "column $col does not exist")
+        }
+        plan.filters[i].is_text = info.texts.contains(col)
+    }
+    for o in plan.order {
+        if !cols.contains(o.col) {
+            return rest_error(400, "42703", "column ${o.col} does not exist")
         }
     }
     let ret_cols: Vec<str> = if plan.select.len() == 0 { cols.clone() } else { plan.select.clone() }
@@ -192,10 +304,12 @@ pub fn handle_rest(req: http.Request, caller: Caller, rules: [Rule]) -> http.Res
     }
     let returning: bool = prefer_has(req, "return=representation")
     let count: bool = prefer_has(req, "count=exact") || prefer_has(req, "count=planned") || prefer_has(req, "count=estimated")
+    let single: bool = returning && wants_single(req)
+    let rk: Vec<str> = row_keys(info)
     match req.method() {
         .Get | .Head => {
             let guard: str = guard_for(rules, table, "select", caller)
-            let rows: Vec<str> = run_rows(build_select(table, ret_cols, plan, guard))?
+            let rows: Vec<str> = run_rows(build_select(table, ret_cols, info.bools, plan, guard))?
             let total: Option<i64> = if count { .Some(count_of(build_count(table, plan, guard))?) } else { .None }
             let r: http.Response = rows_response(req, 200, rows, total)
             if req.method() is .Head {
@@ -210,26 +324,49 @@ pub fn handle_rest(req: http.Request, caller: Caller, rules: [Rule]) -> http.Res
             }
             let t: str = body.trim()
             let rows_json: str = if t.starts_with("[") { t } else { "[$t]" }
+            if !is_object_list(rows_json)? {
+                return rest_error(400, "PGRST102", "the body must be a JSON object or a list of them")
+            }
             let keys: Vec<str> = body_keys(rows_json, cols)?
             if keys.len() == 0 {
                 return rest_error(400, "PGRST204", "no known columns in the body")
             }
             let merge: bool = prefer_has(req, "merge-duplicates")
             let ignore: bool = prefer_has(req, "ignore-duplicates")
+            let target: Vec<str> = []
+            if plan.on_conflict.len() > 0 {
+                for c in plan.on_conflict.split(",") {
+                    let name: str = c.trim()
+                    if !cols.contains(name) {
+                        return rest_error(400, "42703", "column $name does not exist")
+                    }
+                    target.push(name)
+                }
+            } else if merge || ignore {
+                // supabase-js leaves this out for an upsert on the primary key
+                target = info.keys.clone()
+            }
             let ins_guard: str = guard_for(rules, table, "insert", caller)
+            let check: str = ins_guard.clone()
             if ins_guard.len() > 0 {
                 if count_of(build_insert_check(cols, keys, rows_json, ins_guard))? > 0 {
                     return rls_denied(table)
                 }
-                if merge && plan.on_conflict.len() > 0 {
+                if merge && !ignore && target.len() > 0 {
                     let up_guard: str = guard_for(rules, table, "update", caller)
-                    if count_of(build_conflict_check(table, plan.on_conflict, rows_json, up_guard))? > 0 {
+                    if count_of(build_conflict_check(table, target, rows_json, up_guard))? > 0 {
                         return rls_denied(table)
+                    }
+                    if count_of(build_conflict_check(table, target, rows_json, "0"))? > 0 {
+                        check = "$ins_guard AND $up_guard"
                     }
                 }
             }
-            let b: Built = build_insert(table, keys, ret_cols, rows_json, true, plan.on_conflict, merge, ignore)
-            let rows: Vec<str> = run_returning(b)?
+            let b: Built = build_insert(table, keys, ret_cols, info.bools, rk, rows_json, target, merge, ignore)
+            let rows: Vec<str> = run_write(b, table, rk, check, single) catch {
+                WriteStop { denied } => return write_refused(WriteStop { denied }, table),
+                e => return sql_failure(e),
+            }
             if returning {
                 return rows_response(req, 201, rows, .None)
             }
@@ -240,6 +377,9 @@ pub fn handle_rest(req: http.Request, caller: Caller, rules: [Rule]) -> http.Res
                 _ => return rest_error(400, "PGRST102", "body is not valid UTF-8"),
             }
             let t: str = body.trim()
+            if !t.starts_with("{") || !is_object_list("[$t]")? {
+                return rest_error(400, "PGRST102", "the body must be a JSON object")
+            }
             let keys: Vec<str> = body_keys("[$t]", cols)?
             if keys.len() == 0 {
                 return rest_error(400, "PGRST204", "no known columns in the body")
@@ -250,7 +390,10 @@ pub fn handle_rest(req: http.Request, caller: Caller, rules: [Rule]) -> http.Res
                     return rls_denied(table)
                 }
             }
-            let rows: Vec<str> = run_returning(build_update(table, keys, ret_cols, t, plan, guard, true))?
+            let rows: Vec<str> = run_write(build_update(table, keys, ret_cols, info.bools, rk, t, plan, guard), table, rk, guard, single) catch {
+                WriteStop { denied } => return write_refused(WriteStop { denied }, table),
+                e => return sql_failure(e),
+            }
             if returning {
                 return rows_response(req, 200, rows, .None)
             }
@@ -258,7 +401,10 @@ pub fn handle_rest(req: http.Request, caller: Caller, rules: [Rule]) -> http.Res
         }
         .Delete => {
             let guard: str = guard_for(rules, table, "delete", caller)
-            let rows: Vec<str> = run_returning(build_delete(table, ret_cols, plan, guard, true))?
+            let rows: Vec<str> = run_write(build_delete(table, ret_cols, info.bools, rk, plan, guard), table, rk, "", single) catch {
+                WriteStop { denied } => return write_refused(WriteStop { denied }, table),
+                e => return sql_failure(e),
+            }
             if returning {
                 return rows_response(req, 200, rows, .None)
             }
@@ -362,7 +508,7 @@ pub layer Service(move keys: Keys, move rules: Vec<Rule>): http.App needs { sql.
             }
         } catch {
             Oops { message } => rest_error(500, "XX000", message),
-            err => rest_error(500, "XX000", std.text.show(err)),
+            err => sql_failure(err),
         }
         add_cors(ans)
     }

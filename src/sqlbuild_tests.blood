@@ -2,7 +2,7 @@ namespace supablood
 
 test "select with filters and order builds bound sql" {
     let p: Plan = parse_plan([("id", "gt.2"), ("title", "ilike.*milk*"), ("order", "id.desc"), ("limit", "3")])?
-    let b: Built = build_select("todos", ["id", "title"], p, "")
+    let b: Built = build_select("todos", ["id", "title"], [], p, "")
     assert b.text == "SELECT json_object('id', \"id\", 'title', \"title\") AS j FROM \"todos\" WHERE \"id\" > ? AND lower(\"title\") LIKE lower(?) ORDER BY \"id\" DESC LIMIT ?"
     assert b.params.len() == 3
 }
@@ -14,17 +14,30 @@ test "numbers bind as numbers and words as text" {
 }
 
 test "insert reads values from the json body" {
-    let b: Built = build_insert("todos", ["title"], ["id", "title"], "[{\"title\":\"a\"}]", true, "", false, false)
-    assert b.text == "INSERT INTO \"todos\" (\"title\") SELECT json_extract(value, '$.title') FROM json_each(?) WHERE true RETURNING json_object('id', \"id\", 'title', \"title\") AS j"
+    let b: Built = build_insert("todos", ["title"], ["id", "title"], [], ["id"], "[{\"title\":\"a\"}]", [], false, false)
+    assert b.text == "INSERT INTO \"todos\" (\"title\") SELECT json_extract(value, '$.title') FROM json_each(?) WHERE true RETURNING json_object('id', \"id\", 'title', \"title\") AS j, json_object('id', \"id\") AS k"
 }
 
 test "a guard comes first in the where clause" {
     let p: Plan = parse_plan([("id", "eq.1")])?
-    let b: Built = build_select("todos", ["id"], p, "coalesce((user_id = 'u1'), 0)")
+    let b: Built = build_select("todos", ["id"], [], p, "coalesce((user_id = 'u1'), 0)")
     assert b.text == "SELECT json_object('id', \"id\") AS j FROM \"todos\" WHERE (coalesce((user_id = 'u1'), 0)) AND \"id\" = ?"
 }
 
 test "an insert check reads body columns and nulls the rest" {
     let b: Built = build_insert_check(["id", "user_id"], ["user_id"], "[]", "coalesce((user_id = 'u1'), 0)")
     assert b.text == "SELECT count(*) FROM (SELECT NULL AS \"id\", json_extract(value, '$.user_id') AS \"user_id\" FROM json_each(?)) WHERE NOT (coalesce((user_id = 'u1'), 0))"
+}
+
+test "text columns compare with text and others with numbers" {
+    let f: Filter = parse_filter("code", "eq.007")?
+    assert bind_for(f, f.value) == sql.int(7)
+    f.is_text = true
+    assert bind_for(f, f.value) == sql.text("007")
+}
+
+test "a like pattern becomes a glob pattern" {
+    assert like_to_glob("milk%") == "milk*"
+    assert like_to_glob("a_b*") == "a?b*"
+    assert like_to_glob("[x]?") == "[[]x][?]"
 }

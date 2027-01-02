@@ -49,3 +49,15 @@ test "star select means all columns" {
     let cols: Vec<str> = parse_select("*")?
     assert cols.len() == 0
 }
+
+test "a limit too big for the database is refused" {
+    let r: Option<u64> = try parse_count("18446744073709551615")
+    assert r.is_none()
+}
+
+test "on_conflict takes several columns but no odd ones" {
+    let p: Plan = parse_plan([("on_conflict", "a,b")])?
+    assert p.on_conflict == "a,b"
+    let bad: Option<Plan> = try parse_plan([("on_conflict", "a;drop")])
+    assert bad.is_none()
+}

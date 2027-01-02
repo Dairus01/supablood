@@ -187,6 +187,79 @@ test("row level security: public read, logged in write", async () => {
   assert.equal(noDelete.data.length, 0, "notes has no delete rule, so nothing is deleted");
 });
 
+test("anon: nobody logged in owns nothing, not even rows with an empty owner", async () => {
+  const add = await anon.from("todos").insert({ title: "anon row", user_id: "" });
+  assert.equal(add.error?.code, "42501");
+  assert.equal((await admin.from("todos").insert({ title: `empty owner ${stamp}`, user_id: "" })).error, null);
+  const seen = await anon.from("todos").select("*");
+  assert.equal(seen.error, null);
+  assert.equal(seen.data.length, 0);
+  const edit = await anon.from("todos").update({ title: "hacked" }).eq("user_id", "").select();
+  assert.equal(edit.data.length, 0);
+});
+
+test("rest: the other filters, and text that looks like a number or a boolean", async () => {
+  const tag = `f${stamp}`;
+  const rows = ["007", "true", "Milk", "milk"].map((title) => ({ title, tag, user_id: aliceId }));
+  const ins = await alice.from("todos").insert(rows).select("id, done");
+  assert.equal(ins.error, null);
+  assert.equal(ins.data[0].done, false);
+  const ids = ins.data.map((r) => r.id);
+  const q = () => alice.from("todos").select("id, title").eq("tag", tag).order("id");
+  const titles = async (query) => {
+    const r = await query;
+    assert.equal(r.error, null);
+    return r.data.map((x) => x.title);
+  };
+  assert.deepEqual(await titles(q().eq("title", "007")), ["007"]);
+  assert.deepEqual(await titles(q().eq("title", "true")), ["true"]);
+  assert.deepEqual(await titles(q().in("title", ["007", "true"])), ["007", "true"]);
+  assert.deepEqual(await titles(q().like("title", "mi%")), ["milk"]);
+  assert.deepEqual(await titles(q().ilike("title", "mi%")), ["Milk", "milk"]);
+  assert.deepEqual(await titles(q().neq("title", "milk")), ["007", "true", "Milk"]);
+  assert.deepEqual(await titles(q().not("title", "eq", "milk")), ["007", "true", "Milk"]);
+  assert.deepEqual(await titles(q().gt("id", ids[2])), ["milk"]);
+  assert.deepEqual(await titles(q().gte("id", ids[2])), ["Milk", "milk"]);
+  assert.deepEqual(await titles(q().lt("id", ids[1])), ["007"]);
+  assert.deepEqual(await titles(q().lte("id", ids[1])), ["007", "true"]);
+  assert.deepEqual(await titles(q().limit(2)), ["007", "true"]);
+  assert.equal((await q().eq("done", false)).data.length, 4);
+  assert.ok((await q().limit("18446744073709551615")).error, "a huge limit is refused");
+  assert.equal((await alice.from("todos").select("id").limit(1)).error, null, "the server is still up");
+});
+
+test("rest: a failed .single() write changes nothing", async () => {
+  const tag = `s${stamp}`;
+  const rows = ["one", "two"].map((title) => ({ title, tag, user_id: aliceId }));
+  assert.equal((await alice.from("todos").insert(rows)).error, null);
+  assert.ok((await alice.from("todos").update({ title: "both" }).eq("tag", tag).select().single()).error);
+  assert.ok((await alice.from("todos").delete().eq("tag", tag).select().single()).error);
+  const left = await alice.from("todos").select("title").eq("tag", tag).order("id");
+  assert.deepEqual(left.data.map((r) => r.title), ["one", "two"]);
+});
+
+test("rest: upsert on the primary key, and a duplicate gives 409", async () => {
+  const a = await alice.from("todos").insert({ title: "v1", slug: `dup${stamp}`, user_id: aliceId }).select().single();
+  const b = await alice.from("todos").upsert({ id: a.data.id, title: "v2", user_id: aliceId }).select().single();
+  assert.equal(b.error, null);
+  assert.equal(b.data.title, "v2");
+  assert.equal(b.data.slug, `dup${stamp}`);
+  const steal = await bob.from("todos").upsert({ id: a.data.id, title: "stolen", user_id: bobId });
+  assert.equal(steal.error?.code, "42501");
+  const dup = await alice.from("todos").insert({ title: "x", slug: `dup${stamp}`, user_id: aliceId });
+  assert.equal(dup.status, 409);
+  assert.equal(dup.error.code, "23505");
+});
+
+test("auth: user metadata and identities are kept", async () => {
+  const c = createClient(url, key, opts);
+  const up = await c.auth.signUp({ email: `meta${stamp}@example.com`, password, options: { data: { name: "Zoë", age: 7 } } });
+  assert.equal(up.error, null);
+  assert.deepEqual(up.data.user.user_metadata, { name: "Zoë", age: 7 });
+  assert.equal(up.data.user.identities.length, 1);
+  assert.deepEqual((await c.auth.getUser()).data.user.user_metadata, { name: "Zoë", age: 7 });
+});
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function until(check, ms = 6000) {
@@ -256,6 +329,62 @@ test("realtime: a filter only sends matching rows", async () => {
   assert.equal(got.length, 1);
   assert.equal(got[0].new.body, "wanted");
   await admin.removeChannel(c);
+});
+
+test("realtime: broken messages do not stop the server", async () => {
+  const wsUrl = `${url.replace("http", "ws")}/realtime/v1/websocket?vsn=2.0.0&apikey=${key}`;
+  const changes = (list) => ({ config: { postgres_changes: list } });
+  const payloads = ["hello", "", 5, null, true, [], ["x"], {}, { config: 5 }, { access_token: 5 }, { access_token: {} }, changes("x"), changes(["x", 1, null, [1]])];
+  const events = ["phx_join", "access_token", "phx_leave", "x"];
+  const texts = ["", "not json", "5", "null", "[]", "{}", "[1,2,3,4,5]", '{"event":{},"topic":[],"payload":"x"}'];
+  for (const event of events) for (const p of payloads) texts.push(JSON.stringify([null, "1", "t", event, p]));
+  // A new socket for each message, so a closed one cannot hide the next.
+  await Promise.all(texts.map((text) => new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    ws.onerror = () => reject(new Error(`no socket for ${text}`));
+    ws.onopen = () => {
+      ws.send(text);
+      setTimeout(() => { ws.close(); resolve(); }, 300);
+    };
+  })));
+  assert.equal((await fetch(`${url}/rest/v1/`)).status, 200);
+  const c = anon.channel("still-alive").on("postgres_changes", { event: "*", schema: "public", table: "notes" }, () => {});
+  await join(c);
+  await anon.removeChannel(c);
+});
+
+test("realtime: a filter on a text column matches digits", async () => {
+  const got = [];
+  const c = admin
+    .channel("admin-digits")
+    .on("postgres_changes", { event: "INSERT", schema: "public", table: "notes", filter: "body=eq.007" }, (p) => got.push(p));
+  await join(c);
+  assert.equal((await admin.from("notes").insert([{ body: "7" }, { body: "007" }])).error, null);
+  assert.ok(await until(() => got.length > 0), "no event arrived");
+  await sleep(300);
+  assert.deepEqual(got.map((p) => p.new.body), ["007"]);
+  await admin.removeChannel(c);
+});
+
+test("storage: folders with accents list, and the ETag changes with the file", async () => {
+  const bucket = `more${stamp}`;
+  assert.equal((await admin.storage.createBucket(bucket, { public: false })).error, null);
+  assert.equal((await admin.storage.updateBucket(bucket, { public: true })).error, null);
+  assert.equal((await admin.storage.getBucket(bucket)).data.public, true);
+  const files = admin.storage.from(bucket);
+  assert.equal((await files.upload("café/menu.txt", new Blob(["one"], { type: "text/plain" }))).error, null);
+  assert.deepEqual((await files.list("café")).data.map((f) => f.name), ["menu.txt"]);
+  const link = files.getPublicUrl("café/menu.txt").data.publicUrl;
+  const before = await fetch(link);
+  assert.equal(await before.text(), "one");
+  assert.match(before.headers.get("last-modified"), /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/);
+  await sleep(20);
+  assert.equal((await files.update("café/menu.txt", new Blob(["two"], { type: "text/plain" }))).error, null);
+  const after = await fetch(link);
+  assert.equal(await after.text(), "two");
+  assert.notEqual(after.headers.get("etag"), before.headers.get("etag"));
+  assert.equal((await admin.storage.emptyBucket(bucket)).error, null);
+  assert.equal((await admin.storage.deleteBucket(bucket)).error, null);
 });
 
 test("storage: buckets, upload, list, download, update and remove", async () => {

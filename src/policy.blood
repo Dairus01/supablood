@@ -4,8 +4,8 @@
 ///     select = "user_id = auth.uid()"
 ///     all = "true"
 ///
-/// Each rule is a SQL expression. `auth.uid()` is the logged in user's id and `auth.role()` is
-/// `anon` or `authenticated`. A table with no rule for an action denies it, except with the
+/// Each rule is a SQL expression. `auth.uid()` is the logged in user's id, or NULL when nobody is
+/// logged in, and `auth.role()` is `anon` or `authenticated`. A table with no rule for an action denies it, except with the
 /// `service_role` key, which skips every rule.
 namespace supablood
 
@@ -92,9 +92,12 @@ pub fn sql_lit(s: str) -> str {
     "'${s.replace("'", "''")}'"
 }
 
-/// Puts the caller into a rule and wraps it so that NULL counts as false.
+/// Puts the caller into a rule and wraps it so that NULL counts as false. With nobody logged in
+/// `auth.uid()` is NULL, as in Postgres, so `auth.uid() IS NOT NULL` and `user_id = auth.uid()`
+/// are both false for the anon key.
 pub fn bind_rule(expr: str, caller: Caller) -> str {
-    let e: str = expr.replace("auth.uid()", sql_lit(caller.uid)).replace("auth.role()", sql_lit(caller.role))
+    let uid: str = if caller.uid.len() == 0 { "NULL" } else { sql_lit(caller.uid) }
+    let e: str = expr.replace("auth.uid()", uid).replace("auth.role()", sql_lit(caller.role))
     "coalesce(($e), 0)"
 }
 

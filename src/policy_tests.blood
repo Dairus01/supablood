@@ -36,3 +36,9 @@ test "the service role skips rules and missing rules deny" {
     assert guard_for(rules, "t", "select", Caller { role: "service_role", uid: "" }) == ""
     assert guard_for(rules, "t", "select", Caller { role: "anon", uid: "" }) == "0"
 }
+
+test "with nobody logged in auth.uid() is NULL" {
+    let c: Caller = Caller { role: "anon", uid: "" }
+    assert bind_rule("user_id = auth.uid()", c) == "coalesce((user_id = NULL), 0)"
+    assert bind_rule("auth.uid() IS NOT NULL", c) == "coalesce((NULL IS NOT NULL), 0)"
+}

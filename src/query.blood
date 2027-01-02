@@ -23,6 +23,8 @@ pub struct Filter {
     pub negate: bool = false
     pub value: str = ""
     pub list: Vec<str> = []
+    /// Set when the column holds text, so `007` and `true` stay text.
+    pub is_text: bool = false
 }
 
 @derive(Eq, Show)
@@ -184,6 +186,9 @@ pub fn parse_count(raw: str) -> u64 fails { BadQuery } {
         std.Malformed { .. } => fail BadQuery { message: "not a number: $raw" },
         std.Overflow => fail BadQuery { message: "number too large: $raw" },
     }
+    if n > 9_223_372_036_854_775_807 {
+        fail BadQuery { message: "number too large: $raw" }
+    }
     n
 }
 
@@ -202,8 +207,10 @@ pub fn parse_plan(pairs: [(str, str)]) -> Plan fails { BadQuery } {
         } else if k == "offset" {
             plan.offset = .Some(parse_count(v)?)
         } else if k == "on_conflict" {
-            if !is_ident(v) {
-                fail BadQuery { message: "bad on_conflict column: $v" }
+            for c in v.split(",") {
+                if !is_ident(c.trim()) {
+                    fail BadQuery { message: "bad on_conflict column: $v" }
+                }
             }
             plan.on_conflict = v
         } else if k == "columns" {

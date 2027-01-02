@@ -40,6 +40,7 @@ pub struct UserRow {
     pub salt: str
     pub created_at: str
     pub updated_at: str
+    pub user_meta: str
 }
 
 @derive(sql.Row)
@@ -55,7 +56,23 @@ pub struct AppMeta {
 }
 
 @derive(std.Json)
-pub struct EmptyObject {}
+pub struct IdentityData {
+    pub email: str
+    pub sub: str
+}
+
+/// How the user logs in. Apps read an empty list as "this email is already registered".
+@derive(std.Json)
+pub struct IdentityJson {
+    pub identity_id: str
+    pub id: str
+    pub user_id: str
+    pub identity_data: IdentityData
+    pub provider: str = "email"
+    pub last_sign_in_at: str
+    pub created_at: str
+    pub updated_at: str
+}
 
 @derive(std.Json)
 pub struct UserJson {
@@ -69,8 +86,8 @@ pub struct UserJson {
     pub created_at: str
     pub updated_at: str
     pub app_metadata: AppMeta = AppMeta {}
-    pub user_metadata: EmptyObject = EmptyObject {}
-    pub identities: Vec<EmptyObject> = []
+    pub user_metadata: std.json.Value
+    pub identities: Vec<IdentityJson>
 }
 
 @derive(std.Json)
@@ -87,6 +104,7 @@ pub struct SessionJson {
 pub struct PasswordBody {
     pub email: str = ""
     pub password: str = ""
+    pub data: Option<std.json.Value> = .None
 }
 
 @derive(std.Json)
@@ -113,7 +131,7 @@ pub struct AuthFail {
     pub msg: str
 }
 
-pub const AUTH_SCHEMA: str = "CREATE TABLE IF NOT EXISTS _supablood_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS _auth_users(id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, salt TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS _auth_refresh(token TEXT PRIMARY KEY, user_id TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)"
+pub const AUTH_SCHEMA: str = "CREATE TABLE IF NOT EXISTS _supablood_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS _auth_users(id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, salt TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS _auth_refresh(token TEXT PRIMARY KEY, user_id TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS _auth_user_meta(user_id TEXT PRIMARY KEY, data TEXT NOT NULL)"
 
 pub fn now_s() -> i64 needs { std.sys.Clock } {
     std.time.wall_ns() / 1_000_000_000
@@ -165,8 +183,24 @@ pub fn verify_token(secret: str, token: str, now: i64) -> TokenClaims needs { cr
     t.payload
 }
 
+/// The stored API key called `name`, or a new one when there is none or it no longer fits `secret`.
+priv fn api_key(name: str, role: str, secret: str, now: i64) -> str
+    needs { sql.Db, crypto.Crypto }
+    fails { sql.Error, Oops }
+{
+    if meta_get(name)? is .Some(k) {
+        if (try verify_token(secret, k, now)) is .Ok(_) {
+            return k
+        }
+    }
+    let ten_years: i64 = 10 * 365 * 24 * 3600
+    let k: str = sign_token(secret, TokenClaims { role: role.clone(), iat: now, exp: now + ten_years })?
+    meta_set(name, k)?
+    k
+}
+
 /// Loads the JWT secret and API keys from the database, making them on first start.
-/// `SUPABLOOD_JWT_SECRET` overrides the stored secret.
+/// `SUPABLOOD_JWT_SECRET` overrides the stored secret, and changing it makes new keys.
 pub fn load_keys() -> Keys
     needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock, std.sys.Env }
     fails { sql.Error, Oops }
@@ -185,23 +219,8 @@ pub fn load_keys() -> Keys
         }
     }
     let now: i64 = now_s()
-    let ten_years: i64 = 10 * 365 * 24 * 3600
-    let anon: str = match meta_get("anon_key")? {
-        .Some(k) => k,
-        .None => {
-            let k: str = sign_token(secret, TokenClaims { role: "anon", iat: now, exp: now + ten_years })?
-            meta_set("anon_key", k)?
-            k
-        }
-    }
-    let service: str = match meta_get("service_role_key")? {
-        .Some(k) => k,
-        .None => {
-            let k: str = sign_token(secret, TokenClaims { role: "service_role", iat: now, exp: now + ten_years })?
-            meta_set("service_role_key", k)?
-            k
-        }
-    }
+    let anon: str = api_key("anon_key", "anon", secret, now)?
+    let service: str = api_key("service_role_key", "service_role", secret, now)?
     Keys { secret, anon, service }
 }
 
@@ -214,6 +233,16 @@ pub fn hash_password(password: str, salt: str) -> str needs { crypto.Crypto } fa
 }
 
 pub fn user_json(u: UserRow) -> UserJson {
+    let meta: std.json.Value = std.json.decode<std.json.Value>(u.user_meta) ?? std.json.Value.Null
+    let identity: IdentityJson = IdentityJson {
+        identity_id: u.id.clone(),
+        id: u.id.clone(),
+        user_id: u.id.clone(),
+        identity_data: IdentityData { email: u.email.clone(), sub: u.id.clone() },
+        last_sign_in_at: u.updated_at.clone(),
+        created_at: u.created_at.clone(),
+        updated_at: u.updated_at.clone(),
+    }
     UserJson {
         id: u.id.clone(),
         email: u.email.clone(),
@@ -222,15 +251,17 @@ pub fn user_json(u: UserRow) -> UserJson {
         last_sign_in_at: u.updated_at.clone(),
         created_at: u.created_at.clone(),
         updated_at: u.updated_at.clone(),
+        user_metadata: meta,
+        identities: [identity],
     }
 }
 
 priv fn find_user_by_email(email: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
-    sql.query_opt<UserRow>("SELECT id, email, password_hash, salt, created_at, updated_at FROM _auth_users WHERE email = ?", [sql.text(email)])?
+    sql.query_opt<UserRow>("SELECT u.id, u.email, u.password_hash, u.salt, u.created_at, u.updated_at, coalesce(m.data, '{}') AS user_meta FROM _auth_users u LEFT JOIN _auth_user_meta m ON m.user_id = u.id WHERE u.email = ?", [sql.text(email)])?
 }
 
 priv fn find_user_by_id(id: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
-    sql.query_opt<UserRow>("SELECT id, email, password_hash, salt, created_at, updated_at FROM _auth_users WHERE id = ?", [sql.text(id)])?
+    sql.query_opt<UserRow>("SELECT u.id, u.email, u.password_hash, u.salt, u.created_at, u.updated_at, coalesce(m.data, '{}') AS user_meta FROM _auth_users u LEFT JOIN _auth_user_meta m ON m.user_id = u.id WHERE u.id = ?", [sql.text(id)])?
 }
 
 /// Makes a new access token and refresh token for `u`.
@@ -281,6 +312,11 @@ pub fn signup(keys: Keys, body: PasswordBody) -> Result<SessionJson, AuthFail>
     let salt: str = random_hex(16)?
     let hash: str = hash_password(body.password, salt)?
     let _ = sql.exec("INSERT INTO _auth_users(id, email, password_hash, salt, created_at, updated_at) VALUES(?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))", [sql.text(id), sql.text(email), sql.text(hash), sql.text(salt)])?
+    if body.data is .Some(data) {
+        if data is .Object { .. } {
+            let _ = sql.exec("INSERT INTO _auth_user_meta(user_id, data) VALUES(?, ?)", [sql.text(id), sql.text(std.json.encode(data))])?
+        }
+    }
     let .Some(u) = find_user_by_id(id)? else {
         return .Err(fail_auth(500, "unexpected_failure", "user was not saved"))
     }
