@@ -1,0 +1,29 @@
+name: compare
+
+# Measures Supabase self hosted against the latest Supablood release on one runner.
+on:
+  workflow_dispatch:
+  push:
+    branches: [launch]
+    paths: [bench/compare.sh, .github/workflows/compare.yml]
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install wrk
+        run: sudo apt-get update -q && sudo apt-get install -y -q wrk
+      - name: Install the latest Supablood release
+        run: mkdir bin && cd bin && sh ../install.sh
+      - name: Compare
+        run: BIN=bin/supablood OUT=compare.md bash bench/compare.sh
+      - name: Summary
+        if: always()
+        run: cat compare.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compare
+          path: compare.md
