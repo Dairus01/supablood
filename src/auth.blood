@@ -25,6 +25,7 @@ pub struct TokenClaims {
 pub struct Caller {
     pub role: str
     pub uid: str
+    pub session: str = ""
 }
 
 @derive(sql.Row)
@@ -47,6 +48,7 @@ pub struct UserRow {
 pub struct RefreshRow {
     pub user_id: str
     pub revoked: i64
+    pub session_id: str
 }
 
 @derive(std.Json)
@@ -261,31 +263,35 @@ pub fn user_json(u: UserRow) -> UserJson {
     }
 }
 
-priv fn find_user_by_email(email: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
-    sql.query_opt<UserRow>("SELECT u.id, u.email, u.password_hash, u.salt, u.created_at, u.updated_at, coalesce(m.data, '{}') AS user_meta FROM _auth_users u LEFT JOIN _auth_user_meta m ON m.user_id = u.id WHERE u.email = ?", [sql.text(email)])?
+/// Reads users with their metadata, for [[UserRow]].
+pub const USER_SQL: str = "SELECT u.id, u.email, u.password_hash, u.salt, u.created_at, u.updated_at, coalesce(m.data, '{}') AS user_meta FROM _auth_users u LEFT JOIN _auth_user_meta m ON m.user_id = u.id"
+
+pub fn find_user_by_email(email: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<UserRow>("$USER_SQL WHERE u.email = ?", [sql.text(email)])?
 }
 
-priv fn find_user_by_id(id: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
-    sql.query_opt<UserRow>("SELECT u.id, u.email, u.password_hash, u.salt, u.created_at, u.updated_at, coalesce(m.data, '{}') AS user_meta FROM _auth_users u LEFT JOIN _auth_user_meta m ON m.user_id = u.id WHERE u.id = ?", [sql.text(id)])?
+pub fn find_user_by_id(id: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<UserRow>("$USER_SQL WHERE u.id = ?", [sql.text(id)])?
 }
 
-/// Makes a new access token and refresh token for `u`.
-pub fn new_session(keys: Keys, u: UserRow) -> SessionJson
+/// Makes a new access token and refresh token for `u`. A refresh keeps its `session`, and a
+/// login starts a new one.
+pub fn new_session(keys: Keys, u: UserRow, session: str) -> SessionJson
     needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
     fails { sql.Error, Oops }
 {
     let now: i64 = now_s()
-    let session_id: str = new_uuid()?
+    let session_id: str = if session.len() == 0 { new_uuid()? } else { session.clone() }
     let access: str = sign_token(keys.secret, TokenClaims {
         sub: u.id.clone(),
         email: u.email.clone(),
         role: "authenticated",
         iat: now,
         exp: now + ACCESS_TTL,
-        session_id,
+        session_id: session_id.clone(),
     })?
     let refresh: str = random_hex(24)?
-    let _ = sql.exec("INSERT INTO _auth_refresh(token, user_id, created_at) VALUES(?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))", [sql.text(refresh), sql.text(u.id)])?
+    let _ = sql.exec("INSERT INTO _auth_refresh(token, user_id, session_id, created_at) VALUES(?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))", [sql.text(refresh), sql.text(u.id), sql.text(session_id)])?
     SessionJson {
         access_token: access,
         expires_in: ACCESS_TTL,
@@ -295,7 +301,24 @@ pub fn new_session(keys: Keys, u: UserRow) -> SessionJson
     }
 }
 
-priv fn fail_auth(status: u16, code: str, msg: str) -> AuthFail {
+/// Whether `email` could be an address. Only a message to it could tell for sure.
+pub fn email_ok(email: str) -> bool {
+    email.len() >= 3 && email.len() <= EMAIL_MAX && email.contains("@")
+}
+
+/// Saves a new user and returns their id.
+pub fn save_user(email: str, password: str) -> str
+    needs { sql.Db, crypto.Crypto, std.sys.Random }
+    fails { sql.Error, Oops }
+{
+    let id: str = new_uuid()?
+    let salt: str = random_hex(16)?
+    let hash: str = hash_password(password, salt)?
+    let _ = sql.exec("INSERT INTO _auth_users(id, email, password_hash, salt, created_at, updated_at) VALUES(?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))", [sql.text(id), sql.text(email), sql.text(hash), sql.text(salt)])?
+    id
+}
+
+pub fn fail_auth(status: u16, code: str, msg: str) -> AuthFail {
     AuthFail { status, code: code.clone(), msg: msg.clone() }
 }
 
@@ -304,7 +327,7 @@ pub fn signup(keys: Keys, body: PasswordBody, ip: str) -> Result<SessionJson, Au
     fails { sql.Error, Oops }
 {
     let email: str = std.text.ascii_lower_str(body.email.trim())
-    if email.len() < 3 || email.len() > EMAIL_MAX || !email.contains("@") {
+    if !email_ok(email) {
         return .Err(fail_auth(400, "validation_failed", "Unable to validate email address: invalid format"))
     }
     if body.password.len() < 6 {
@@ -316,10 +339,7 @@ pub fn signup(keys: Keys, body: PasswordBody, ip: str) -> Result<SessionJson, Au
     if find_user_by_email(email)? is .Some(_) {
         return .Err(fail_auth(422, "user_already_exists", "User already registered"))
     }
-    let id: str = new_uuid()?
-    let salt: str = random_hex(16)?
-    let hash: str = hash_password(body.password, salt)?
-    let _ = sql.exec("INSERT INTO _auth_users(id, email, password_hash, salt, created_at, updated_at) VALUES(?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))", [sql.text(id), sql.text(email), sql.text(hash), sql.text(salt)])?
+    let id: str = save_user(email, body.password)?
     if body.data is .Some(data) {
         if data is .Object { .. } {
             let _ = sql.exec("INSERT INTO _auth_user_meta(user_id, data) VALUES(?, ?)", [sql.text(id), sql.text(std.json.encode(data))])?
@@ -328,7 +348,7 @@ pub fn signup(keys: Keys, body: PasswordBody, ip: str) -> Result<SessionJson, Au
     let .Some(u) = find_user_by_id(id)? else {
         return .Err(fail_auth(500, "unexpected_failure", "user was not saved"))
     }
-    .Ok(new_session(keys, u)?)
+    .Ok(new_session(keys, u, "")?)
 }
 
 pub fn password_login(keys: Keys, body: PasswordBody, ip: str) -> Result<SessionJson, AuthFail>
@@ -357,14 +377,14 @@ pub fn password_login(keys: Keys, body: PasswordBody, ip: str) -> Result<Session
     }
     login_worked(email, ip)?
     let _ = sql.exec("UPDATE _auth_users SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?", [sql.text(u.id)])?
-    .Ok(new_session(keys, u)?)
+    .Ok(new_session(keys, u, "")?)
 }
 
 pub fn refresh_login(keys: Keys, body: RefreshBody) -> Result<SessionJson, AuthFail>
     needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
     fails { sql.Error, Oops }
 {
-    let .Some(r) = sql.query_opt<RefreshRow>("SELECT user_id, revoked FROM _auth_refresh WHERE token = ?", [sql.text(body.refresh_token)])? else {
+    let .Some(r) = sql.query_opt<RefreshRow>("SELECT user_id, revoked, session_id FROM _auth_refresh WHERE token = ?", [sql.text(body.refresh_token)])? else {
         return .Err(fail_auth(400, "refresh_token_not_found", "Invalid Refresh Token: Refresh Token Not Found"))
     }
     if r.revoked != 0 {
@@ -374,7 +394,7 @@ pub fn refresh_login(keys: Keys, body: RefreshBody) -> Result<SessionJson, AuthF
     let .Some(u) = find_user_by_id(r.user_id)? else {
         return .Err(fail_auth(400, "user_not_found", "User not found"))
     }
-    .Ok(new_session(keys, u)?)
+    .Ok(new_session(keys, u, r.session_id)?)
 }
 
 pub fn get_user(uid: str) -> Option<UserJson> needs { sql.Db } fails { sql.Error } {
@@ -382,8 +402,4 @@ pub fn get_user(uid: str) -> Option<UserJson> needs { sql.Db } fails { sql.Error
         return .None
     }
     .Some(user_json(u))
-}
-
-pub fn logout(uid: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("UPDATE _auth_refresh SET revoked = 1 WHERE user_id = ?", [sql.text(uid)])?
 }

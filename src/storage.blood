@@ -429,7 +429,7 @@ pub fn mime_ok(mimes: Option<str>, content_type: str) -> bool needs { sql.Db } f
     n > 0
 }
 
-pub fn handle_upload(req: http.Request, caller: Caller, rules: [Rule], bucket: str, name: str, is_update: bool) -> http.Response
+pub fn handle_upload(req: http.Request, caller: Caller, rules: [Rule], bucket: str, name: str, is_update: bool, grant: Option<Grant>) -> http.Response
     needs { sql.Db, std.sys.Random }
     fails { sql.Error, Oops }
 {
@@ -458,7 +458,12 @@ pub fn handle_upload(req: http.Request, caller: Caller, rules: [Rule], bucket: s
     if !mime_ok(b.allowed_mime_types, up.content_type)? {
         return st_error(415, "invalid_mime_type", "mime type ${up.content_type} is not supported")
     }
-    let upsert: bool = std.text.ascii_lower_str(req.header("x-upsert") ?? "false") == "true"
+    // A signed upload URL was checked against the rules when it was made
+    let granted: bool = grant.is_some()
+    let upsert: bool = match grant {
+        .Some(g) => g.upsert,
+        .None => std.text.ascii_lower_str(req.header("x-upsert") ?? "false") == "true",
+    }
     let existing: Option<OwnerRow> = sql.query_opt<OwnerRow>("SELECT id, owner FROM _storage_objects WHERE bucket = ? AND name = ?", [sql.text(bucket), sql.text(name)])?
     let key: str = "$bucket/$name"
     match existing {
@@ -466,7 +471,7 @@ pub fn handle_upload(req: http.Request, caller: Caller, rules: [Rule], bucket: s
             if !is_update && !upsert {
                 return st_error(409, "Duplicate", "The resource already exists")
             }
-            if !obj_allowed(rules, caller, "update", row.id, bucket, name, row.owner)? {
+            if !granted && !obj_allowed(rules, caller, "update", row.id, bucket, name, row.owner)? {
                 return st_denied()
             }
             let _ = sql.exec("UPDATE _storage_objects SET content_type = ?, cache_control = ?, size = ?, data = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?", [sql.text(up.content_type), sql.text(up.cache_control), sql.int(size), sql.bytes(up.data), sql.text(row.id)])?
@@ -477,26 +482,17 @@ pub fn handle_upload(req: http.Request, caller: Caller, rules: [Rule], bucket: s
                 return st_not_found()
             }
             let id: str = new_uuid()?
-            let owner: Option<str> = owner_of(caller)
-            if !obj_allowed(rules, caller, "insert", id, bucket, name, owner)? {
+            let owner: Option<str> = match grant {
+                .Some(g) => g.owner.clone(),
+                .None => owner_of(caller),
+            }
+            if !granted && !obj_allowed(rules, caller, "insert", id, bucket, name, owner)? {
                 return st_denied()
             }
-            let _ = sql.exec("INSERT INTO _storage_objects (id, bucket, name, owner, content_type, cache_control, size, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [sql.text(id), sql.text(bucket), sql.text(name), opt_text(owner_of(caller)), sql.text(up.content_type), sql.text(up.cache_control), sql.int(size), sql.bytes(up.data)])?
+            let _ = sql.exec("INSERT INTO _storage_objects (id, bucket, name, owner, content_type, cache_control, size, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [sql.text(id), sql.text(bucket), sql.text(name), opt_text(owner), sql.text(up.content_type), sql.text(up.cache_control), sql.int(size), sql.bytes(up.data)])?
             json_response(200, "{\"Id\":${std.json.encode(id)},\"Key\":${std.json.encode(key)}}")
         }
     }
-}
-
-pub fn file_response(move f: FileRow) -> http.Response {
-    let ctype: str = f.content_type.clone()
-    let cache: str = f.cache_control.clone()
-    let etag: str = "\"${f.etag}\""
-    let modified: str = f.modified.clone()
-    http.Response.bytes(200, move f.data)
-        .with_content_type(ctype)
-        .with_header("Cache-Control", cache)
-        .with_header("ETag", etag)
-        .with_header("Last-Modified", modified)
 }
 
 /// The ETag changes with every update. Last-Modified uses the HTTP date form.
@@ -504,14 +500,14 @@ pub fn read_file(bucket: str, name: str) -> Option<FileRow> needs { sql.Db } fai
     sql.query_opt<FileRow>("SELECT id, owner, content_type, cache_control, id || '-' || updated_at AS etag, substr('SunMonTueWedThuFriSat', CAST(strftime('%w', updated_at) AS INTEGER) * 3 + 1, 3) || ', ' || strftime('%d', updated_at) || ' ' || substr('JanFebMarAprMayJunJulAugSepOctNovDec', CAST(strftime('%m', updated_at) AS INTEGER) * 3 - 2, 3) || ' ' || strftime('%Y %H:%M:%S', updated_at) || ' GMT' AS modified, data FROM _storage_objects WHERE bucket = ? AND name = ?", [sql.text(bucket), sql.text(name)])?
 }
 
-pub fn handle_download(caller: Caller, rules: [Rule], bucket: str, name: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+pub fn handle_download(req: http.Request, caller: Caller, rules: [Rule], bucket: str, name: str) -> http.Response needs { sql.Db } fails { sql.Error } {
     let .Some(f) = read_file(bucket, name)? else {
         return st_not_found()
     }
     if !obj_allowed(rules, caller, "select", f.id, bucket, name, f.owner)? {
         return st_not_found()
     }
-    file_response(move f)
+    file_response(req, move f)
 }
 
 /// `GET /storage/v1/object/public/...`: anyone may read a file in a public bucket.
@@ -529,7 +525,7 @@ pub fn handle_public(req: http.Request) -> http.Response needs { sql.Db } fails 
     let .Some(f) = read_file(bucket, name)? else {
         return st_not_found()
     }
-    file_response(move f)
+    file_response(req, move f)
 }
 
 pub fn handle_list(req: http.Request, caller: Caller, rules: [Rule], bucket: str) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -568,6 +564,9 @@ pub fn handle_remove(req: http.Request, caller: Caller, rules: [Rule], bucket: s
         return st_error(404, "Bucket not found", "Bucket not found")
     }
     let text: str = std.bytes.to_str(req.body_bytes()) ?? "{}"
+    if sql.scalar<i64>("SELECT json_valid(?)", [sql.text(text)])? == 0 {
+        return st_error(400, "invalid_json", "The body is not valid JSON")
+    }
     let guard: str = guard_for(rules, "storage_objects", "delete", caller)
     if guard == "0" {
         return json_response(200, "[]")
@@ -602,9 +601,9 @@ pub fn handle_storage(req: http.Request, caller: Caller, rules: [Rule], route: u
         return st_error(400, "InvalidKey", "The object name is not valid")
     }
     match route {
-        24 | 27 => handle_download(caller, rules, bucket, name)?,
-        25 => handle_upload(req, caller, rules, bucket, name, false)?,
-        26 => handle_upload(req, caller, rules, bucket, name, true)?,
+        24 | 27 => handle_download(req, caller, rules, bucket, name)?,
+        25 => handle_upload(req, caller, rules, bucket, name, false, .None)?,
+        26 => handle_upload(req, caller, rules, bucket, name, true, .None)?,
         _ => st_error(404, "not_found", "Not found"),
     }
 }

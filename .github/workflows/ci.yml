@@ -40,8 +40,8 @@ jobs:
 
       - name: Start Supablood
         run: |
-          cp examples/schema.sql schema.sql
-          cp examples/policies.toml policies.toml
+          cat examples/schema.sql tests/compat/schema.sql > schema.sql
+          cat examples/policies.toml tests/compat/policies.toml > policies.toml
           ./supablood > server.log 2>&1 &
           for i in $(seq 1 100); do
             if curl -fsS http://127.0.0.1:54321/rest/v1/ >/dev/null 2>&1; then break; fi
@@ -52,6 +52,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: The packed dashboard is up to date
+        run: node dashboard/pack.mjs --check
 
       - name: supabase-js compat tests
         working-directory: tests/compat

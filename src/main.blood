@@ -1,6 +1,6 @@
 namespace supablood
 
-pub const VERSION: str = "0.1.2"
+pub const VERSION: str = "0.2.0"
 
 /// Runs schema.sql from the current folder, if it is there.
 pub fn run_schema_file() needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, std.Malformed } {
@@ -37,6 +37,7 @@ pub fn main() -> u8 {
                 provide { sql.sqlite.Open("supablood.db", .{}) } {
                     sql.exec_script(AUTH_SCHEMA)?
                     sql.exec_script(LIMITS_SCHEMA)?
+                    upgrade_auth()?
                     run_schema_file()?
                     sql.exec_script(RT_SCHEMA)?
                     sql.exec_script(STORAGE_SCHEMA)?
@@ -47,6 +48,7 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("supablood $VERSION")
                     std.sys.Stdio.eprintln("API URL: http://127.0.0.1:$port")
                     std.sys.Stdio.eprintln("realtime: ws://127.0.0.1:$port/realtime/v1/websocket")
+                    std.sys.Stdio.eprintln("dashboard: http://127.0.0.1:$port/dashboard")
                     std.sys.Stdio.eprintln("storage: http://127.0.0.1:$port/storage/v1")
                     std.sys.Stdio.eprintln("anon key: ${keys.anon}")
                     std.sys.Stdio.eprintln("service_role key: ${keys.service}")
@@ -59,7 +61,7 @@ pub fn main() -> u8 {
                     let rt_rules: Vec<Rule> = load_rules()?
                     let inbox = std.sync.Shared.new_mutex(RtInbox {})
                     defer std.sync.Shared.release_mutex_with(move inbox, |move v: RtInbox| {
-                        let RtInbox { metas: _, fresh } = move v
+                        let RtInbox { metas: _, fresh, posts: _ } = move v
                         for d in move fresh {
                             let _ = http.DetachedConn.into_raw(move d)
                         }

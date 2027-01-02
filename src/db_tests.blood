@@ -53,7 +53,7 @@ test "a number sent as text cannot get around a number rule" {
         provide { sql.sqlite.Memory } {
             sql.exec_script("CREATE TABLE t(id INTEGER PRIMARY KEY, level INTEGER)")?
             let check: str = "coalesce((level > 5), 0)"
-            let bad: Built = build_insert("t", ["level"], ["id"], [], ["id"], "[{\"level\":\"1\"}]", [], false, false)
+            let bad: Built = build_insert("t", ["level"], plain_cols(["id"]), "json_array()", ["id"], "[{\"level\":\"1\"}]", [], false, false)
             let stopped: bool = try {
                 let _ = run_write(bad, "t", ["id"], check, false)?
                 false
@@ -63,7 +63,7 @@ test "a number sent as text cannot get around a number rule" {
             }
             assert stopped
             assert sql.scalar<i64>("SELECT count(*) FROM t", [])? == 0
-            let good: Built = build_insert("t", ["level"], ["id"], [], ["id"], "[{\"level\":\"9\"}]", [], false, false)
+            let good: Built = build_insert("t", ["level"], plain_cols(["id"]), "json_array()", ["id"], "[{\"level\":\"9\"}]", [], false, false)
             assert run_write(good, "t", ["id"], check, false)?.len() == 1
         }
     }
@@ -74,7 +74,7 @@ test "a rule may look at another table" {
         provide { sql.sqlite.Memory } {
             sql.exec_script("CREATE TABLE team(uid TEXT); INSERT INTO team VALUES ('u1'); CREATE TABLE t(id INTEGER PRIMARY KEY, owner TEXT)")?
             let check: str = "coalesce((owner IN (SELECT uid FROM team)), 0)"
-            let good: Built = build_insert("t", ["owner"], ["id"], [], ["id"], "[{\"owner\":\"u1\"}]", [], false, false)
+            let good: Built = build_insert("t", ["owner"], plain_cols(["id"]), "json_array()", ["id"], "[{\"owner\":\"u1\"}]", [], false, false)
             assert run_write(good, "t", ["id"], check, false)?.len() == 1
         }
     }
@@ -89,15 +89,15 @@ test "tables with no key or a key of two columns are checked too" {
             assert one == ["rowid"]
             let two: Vec<str> = row_keys(table_info("b")?)
             assert two == ["x", "y"]
-            let a: Built = build_insert("a", ["n"], ["n"], [], one, "[{\"n\":6},{\"n\":7}]", [], false, false)
+            let a: Built = build_insert("a", ["n"], plain_cols(["n"]), "json_array()", one, "[{\"n\":6},{\"n\":7}]", [], false, false)
             assert run_write(a, "a", one, check, false)?.len() == 2
-            let b: Built = build_insert("b", ["x", "y", "n"], ["n"], [], two, "[{\"x\":\"p\",\"y\":1,\"n\":6},{\"x\":\"p\",\"y\":2,\"n\":7}]", [], false, false)
+            let b: Built = build_insert("b", ["x", "y", "n"], plain_cols(["n"]), "json_array()", two, "[{\"x\":\"p\",\"y\":1,\"n\":6},{\"x\":\"p\",\"y\":2,\"n\":7}]", [], false, false)
             assert run_write(b, "b", two, check, false)?.len() == 2
-            let merge: Built = build_insert("b", ["x", "y", "n"], ["n"], [], two, "[{\"x\":\"p\",\"y\":1,\"n\":\"2\"}]", two, true, false)
+            let merge: Built = build_insert("b", ["x", "y", "n"], plain_cols(["n"]), "json_array()", two, "[{\"x\":\"p\",\"y\":1,\"n\":\"2\"}]", two, true, false)
             // A number sent as text still finds the row it would overwrite.
             assert count_of(build_conflict_check("b", two, "[{\"x\":\"p\",\"y\":\"1\"}]", "0"))? == 1
             assert count_of(build_conflict_check("b", ["y"], "[{\"y\":\"1\"}]", "0"))? == 1
-            let r: Option<Vec<str>> = try run_write(merge, "b", two, check, false)
+            let r: Option<Vec<LinkedRow>> = try run_write(merge, "b", two, check, false)
             assert r.is_none()
             assert sql.scalar<i64>("SELECT n FROM b WHERE y = 1", [])? == 6
         }
@@ -113,7 +113,8 @@ test "booleans come back as true and false, and types are known" {
             assert info.bools == ["done"]
             assert info.texts == ["code"]
             assert info.keys == ["id"]
-            let rows: Vec<str> = run_rows(build_select("t", ["done"], info.bools, Plan {}, ""))?
+            let b: Built = build_select("t", out_cols(parse_plan([("select", "done")])?, info)?, "json_array()", Plan {}, "")
+            let rows: Vec<str> = fill_embeds(sql.query_as<LinkedRow>(b.text, b.params)?, [], Caller { role: "anon", uid: "" }, [])?
             assert json_array(rows) == "[{\"done\":true},{\"done\":false},{\"done\":null}]"
         }
     }

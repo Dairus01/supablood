@@ -16,6 +16,7 @@ pub struct NameRow {
 pub struct WriteRow {
     pub j: str
     pub k: str
+    pub l: str
 }
 
 /// Why a write was undone: the rule refused a row, or `.single()` did not match one row.
@@ -29,6 +30,7 @@ pub struct TableInfo {
     pub cols: Vec<str> = []
     pub texts: Vec<str> = []
     pub bools: Vec<str> = []
+    pub jsons: Vec<str> = []
     pub keys: Vec<str> = []
 }
 
@@ -75,6 +77,15 @@ pub fn routes() -> Vec<http.Endpoint> {
     for e in move storage_routes() {
         out.push(e)
     }
+    for e in move more_routes() {
+        out.push(e)
+    }
+    for e in move file_routes() {
+        out.push(e)
+    }
+    for e in move dashboard_routes() {
+        out.push(e)
+    }
     out
 }
 
@@ -86,7 +97,7 @@ pub fn add_cors(move r: http.Response) -> http.Response {
     r.with_header("Access-Control-Allow-Origin", "*")
         .with_header("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
         .with_header("Access-Control-Allow-Headers", "authorization, apikey, content-type, prefer, accept, accept-profile, content-profile, range, x-client-info, x-supabase-api-version, x-upsert, cache-control, x-metadata, content-encoding")
-        .with_header("Access-Control-Expose-Headers", "Content-Range, Content-Location, Content-Type, Content-Length, ETag, Retry-After")
+        .with_header("Access-Control-Expose-Headers", "Content-Range, Content-Location, Content-Type, Content-Length, Content-Disposition, Accept-Ranges, ETag, Retry-After, X-Total-Count, Link")
 }
 
 /// A PostgREST style error body.
@@ -117,7 +128,7 @@ pub fn caller_of(keys: Keys, req: http.Request) -> Option<Caller> needs { crypto
         _ => return .None,
     }
     let _ = api_claims
-    .Some(Caller { role: claims.role.clone(), uid: claims.sub.clone() })
+    .Some(Caller { role: claims.role.clone(), uid: claims.sub.clone(), session: claims.session_id.clone() })
 }
 
 /// Reads the columns of a table.
@@ -131,6 +142,9 @@ pub fn table_info(table: str) -> TableInfo needs { sql.Db } fails { sql.Error } 
         }
         if std.text.ascii_lower_str(r.r#type).starts_with("bool") {
             out.bools.push(r.name.clone())
+        }
+        if std.text.ascii_lower_str(r.r#type).starts_with("json") {
+            out.jsons.push(r.name.clone())
         }
         if r.pk > 0 {
             out.keys.push(r.name.clone())
@@ -158,6 +172,9 @@ pub fn sql_failure(e: sql.Error) -> http.Response {
     if e is .Constraint {
         return rest_error(400, "23514", "a value is missing or breaks a constraint of the table")
     }
+    if e is .Decode {
+        return rest_error(400, "22P02", "a value has the wrong type for its column")
+    }
     rest_error(500, "XX000", std.text.show(e))
 }
 
@@ -177,25 +194,16 @@ pub fn body_keys(rows_json: str, cols: [str]) -> Vec<str> needs { sql.Db } fails
     out
 }
 
-pub fn run_rows(b: Built) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let rows: Vec<JRow> = sql.query_as<JRow>(b.text, b.params)?
-    let out: Vec<str> = []
-    for r in move rows {
-        out.push(r.j)
-    }
-    out
-}
-
 /// Runs a write and returns its rows. The whole write is undone unless every row, as it was
 /// stored, passes `check`, and when `single` is set and it did not touch exactly one row.
 /// An empty check always passes. `keys` are the columns the statement returns as `k`.
-pub fn run_write(b: Built, table: str, keys: [str], check: str, single: bool) -> Vec<str> needs { sql.Db } fails { sql.Error, WriteStop } {
-    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> Vec<str> {
-        let out: Vec<str> = []
+pub fn run_write(b: Built, table: str, keys: [str], check: str, single: bool) -> Vec<LinkedRow> needs { sql.Db } fails { sql.Error, WriteStop } {
+    sql.tx_with(.Immediate, |mut tx: sql.Tx| -> Vec<LinkedRow> {
+        let out: Vec<LinkedRow> = []
         let passed: i64 = provide { sql.InTx(tx.id()) } {
             let found: Vec<str> = []
             for r in sql.returning_all<WriteRow>(b.text, b.params)? {
-                out.push(r.j.clone())
+                out.push(LinkedRow { link: .None, j: r.j.clone(), l: r.l.clone() })
                 found.push(r.k.clone())
             }
             if check.len() == 0 || found.len() == 0 {
@@ -248,7 +256,7 @@ pub fn prefer_has(req: http.Request, word: str) -> bool {
 }
 
 /// Sends rows the way PostgREST does: an array, or one object for `.single()`.
-pub fn rows_response(req: http.Request, status: u16, rows: [str], total: Option<i64>) -> http.Response {
+pub fn rows_response(req: http.Request, status: u16, rows: [str], total: Option<i64>, offset: u64) -> http.Response {
     if wants_single(req) {
         if rows.len() != 1 {
             return not_single()
@@ -257,7 +265,7 @@ pub fn rows_response(req: http.Request, status: u16, rows: [str], total: Option<
     }
     let r: http.Response = json_response(status, json_array(rows))
     if total is .Some(t) {
-        let range: str = if rows.len() == 0 { "*/$t" } else { "0-${rows.len() - 1}/$t" }
+        let range: str = if rows.len() == 0 { "*/$t" } else { "$offset-${offset + rows.len() - 1}/$t" }
         return r.with_header("Content-Range", range)
     }
     r
@@ -269,6 +277,14 @@ pub fn rls_denied(table: str) -> http.Response {
 
 pub fn count_of(b: Built) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.scalar<i64>(b.text, b.params)?
+}
+
+/// [[fill_embeds]], for plans that were already checked.
+priv fn fill(rows: [LinkedRow], embeds: [Embed], caller: Caller, rules: [Rule]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    fill_embeds(rows, embeds, caller, rules) catch {
+        RestFail { .. } => fail sql.Error.Internal,
+        e => fail e,
+    }
 }
 
 pub fn handle_rest(req: http.Request, caller: Caller, rules: [Rule]) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -288,24 +304,20 @@ pub fn handle_rest(req: http.Request, caller: Caller, rules: [Rule]) -> http.Res
     let plan: Plan = parse_plan(pairs) catch {
         e => return rest_error(400, "PGRST100", e.message),
     }
-    for i in 0..plan.filters.len() {
-        let col: str = plan.filters[i].col.clone()
-        if !cols.contains(col) {
-            return rest_error(400, "42703", "column $col does not exist")
-        }
-        plan.filters[i].is_text = info.texts.contains(col)
+    let ready: Option<(Vec<Embed>, Vec<OutCol>)> = .None
+    try {
+        settle_plan(mut plan, info)?
+        let found: Vec<Embed> = settle_embeds(mut plan, table, caller, rules)?
+        ready = .Some((found, out_cols(plan, info)?))
+    } catch {
+        RestFail { status, code, message } => return rest_error(status, code, message),
+        e => return sql_failure(e),
     }
-    for o in plan.order {
-        if !cols.contains(o.col) {
-            return rest_error(400, "42703", "column ${o.col} does not exist")
-        }
+    let .Some((embeds, ret)) = ready else {
+        return rest_error(500, "XX000", "could not read the query")
     }
-    let ret_cols: Vec<str> = if plan.select.len() == 0 { cols.clone() } else { plan.select.clone() }
-    for c in ret_cols {
-        if !cols.contains(c) {
-            return rest_error(400, "42703", "column $c does not exist")
-        }
-    }
+    let links: str = links_expr(embeds)
+    let offset: u64 = plan.offset ?? 0
     let returning: bool = prefer_has(req, "return=representation")
     let count: bool = prefer_has(req, "count=exact") || prefer_has(req, "count=planned") || prefer_has(req, "count=estimated")
     let single: bool = returning && wants_single(req)
@@ -313,14 +325,11 @@ pub fn handle_rest(req: http.Request, caller: Caller, rules: [Rule]) -> http.Res
     match req.method() {
         .Get | .Head => {
             let guard: str = guard_for(rules, table, "select", caller)
-            let rows: Vec<str> = run_rows(build_select(table, ret_cols, info.bools, plan, guard))?
+            let b: Built = build_select(table, ret, links, plan, guard)
+            let found: Vec<LinkedRow> = if req.method() is .Head { [] } else { sql.query_as<LinkedRow>(b.text, b.params)? }
+            let rows: Vec<str> = fill(found, embeds, caller, rules)?
             let total: Option<i64> = if count { .Some(count_of(build_count(table, plan, guard))?) } else { .None }
-            let r: http.Response = rows_response(req, 200, rows, total)
-            if req.method() is .Head {
-                let empty: Vec<str> = []
-                return rows_response(req, 200, empty, total)
-            }
-            r
+            rows_response(req, 200, rows, total, offset)
         }
         .Post => {
             let body: str = std.bytes.to_str(req.body_bytes()) catch {
@@ -366,13 +375,13 @@ pub fn handle_rest(req: http.Request, caller: Caller, rules: [Rule]) -> http.Res
                     }
                 }
             }
-            let b: Built = build_insert(table, keys, ret_cols, info.bools, rk, rows_json, target, merge, ignore)
-            let rows: Vec<str> = run_write(b, table, rk, check, single) catch {
+            let b: Built = build_insert(table, keys, ret, links, rk, rows_json, target, merge, ignore)
+            let found: Vec<LinkedRow> = run_write(b, table, rk, check, single) catch {
                 WriteStop { denied } => return write_refused(WriteStop { denied }, table),
                 e => return sql_failure(e),
             }
             if returning {
-                return rows_response(req, 201, rows, .None)
+                return rows_response(req, 201, fill(found, embeds, caller, rules)?, .None, 0)
             }
             http.Response.bytes(201, std.bytes.of_str(""))
         }
@@ -394,23 +403,23 @@ pub fn handle_rest(req: http.Request, caller: Caller, rules: [Rule]) -> http.Res
                     return rls_denied(table)
                 }
             }
-            let rows: Vec<str> = run_write(build_update(table, keys, ret_cols, info.bools, rk, t, plan, guard), table, rk, guard, single) catch {
+            let found: Vec<LinkedRow> = run_write(build_update(table, keys, ret, links, rk, t, plan, guard), table, rk, guard, single) catch {
                 WriteStop { denied } => return write_refused(WriteStop { denied }, table),
                 e => return sql_failure(e),
             }
             if returning {
-                return rows_response(req, 200, rows, .None)
+                return rows_response(req, 200, fill(found, embeds, caller, rules)?, .None, 0)
             }
             http.Response.no_content()
         }
         .Delete => {
             let guard: str = guard_for(rules, table, "delete", caller)
-            let rows: Vec<str> = run_write(build_delete(table, ret_cols, info.bools, rk, plan, guard), table, rk, "", single) catch {
+            let found: Vec<LinkedRow> = run_write(build_delete(table, ret, links, rk, plan, guard), table, rk, "", single) catch {
                 WriteStop { denied } => return write_refused(WriteStop { denied }, table),
                 e => return sql_failure(e),
             }
             if returning {
-                return rows_response(req, 200, rows, .None)
+                return rows_response(req, 200, fill(found, embeds, caller, rules)?, .None, 0)
             }
             http.Response.no_content()
         }
@@ -467,7 +476,8 @@ pub fn handle_auth(keys: Keys, req: http.Request, caller: Caller, route: u32) ->
         }
         9 => {
             if caller.uid.len() > 0 {
-                logout(caller.uid)?
+                let q: Vec<(str, str)> = http.Form.parse(std.bytes.to_str(req.query()) ?? "")
+                end_sessions(caller.uid, http.Form.get_cloned(q, "scope") ?? "global", caller.session)?
             }
             http.Response.no_content()
         }
@@ -500,6 +510,15 @@ pub layer Service(move keys: Keys, move rules: Vec<Rule>): http.App needs { sql.
             }
             return add_cors(pub_ans)
         }
+        if route >= DASH_FIRST && route < DASH_FIRST + 3 {
+            return dashboard_page(route)
+        }
+        if route == FILES_FIRST || route == FILES_FIRST + 1 {
+            let signed: http.Response = handle_signed(keys.secret, req, route) catch {
+                _ => st_error(500, "InternalError", "storage failed"),
+            }
+            return add_cors(signed)
+        }
         let .Some(caller) = caller_of(keys, req) else {
             return add_cors(json_response(401, "{\"message\":\"Invalid API key\",\"hint\":\"Double check your apikey header\"}"))
         }
@@ -508,6 +527,12 @@ pub layer Service(move keys: Keys, move rules: Vec<Rule>): http.App needs { sql.
                 handle_rest(req, caller, rules)?
             } else if route < STORAGE_FIRST {
                 handle_auth(keys, req, caller, route)?
+            } else if route >= DASH_FIRST {
+                dashboard_tables(caller)?
+            } else if route >= FILES_FIRST {
+                handle_files(keys.secret, req, caller, rules, route)?
+            } else if route >= MORE_FIRST {
+                handle_account(req, caller, route)?
             } else {
                 handle_storage(req, caller, rules, route)?
             }

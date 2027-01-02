@@ -1,0 +1,236 @@
+/// Changing accounts: `auth.updateUser()` for the logged in user, and the `auth.admin` calls for
+/// the service_role key.
+namespace supablood
+
+/// The first route id in [[more_routes]].
+pub const MORE_FIRST: u32 = 30
+
+pub const SESSION_COLUMN: str = "ALTER TABLE _auth_refresh ADD COLUMN session_id TEXT NOT NULL DEFAULT ''"
+
+@derive(std.Json)
+pub struct AccountBody {
+    pub email: Option<str> = .None
+    pub password: Option<str> = .None
+    pub data: Option<std.json.Value> = .None
+    pub user_metadata: Option<std.json.Value> = .None
+}
+
+/// Routes added after the storage ones, so older route ids stay the same.
+pub fn more_routes() -> Vec<http.Endpoint> {
+    [
+        http.put_route("/auth/v1/user"),
+        http.get_route("/auth/v1/admin/users"),
+        http.post_route("/auth/v1/admin/users"),
+        http.get_route("/auth/v1/admin/users/{id}"),
+        http.put_route("/auth/v1/admin/users/{id}"),
+        http.delete_route("/auth/v1/admin/users/{id}"),
+        http.route(.Options, "/auth/v1/admin/users"),
+        http.route(.Options, "/auth/v1/admin/users/{id}"),
+    ]
+}
+
+/// Databases from before v0.2 have no session on their refresh tokens.
+pub fn upgrade_auth() needs { sql.Db } fails { sql.Error } {
+    if !has_str(table_info("_auth_refresh")?.cols, "session_id") {
+        sql.exec_script(SESSION_COLUMN)?
+    }
+}
+
+/// The member `key` of a JSON object. When a key is written twice the last one counts.
+pub fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let out: Option<std.json.Value> = .None
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                out = .Some(values[i].clone())
+            }
+        }
+    }
+    out
+}
+
+/// Merges new user metadata into the old the way Supabase does: key by key, and null removes one.
+pub fn merge_meta(old: std.json.Value, new: std.json.Value) -> str {
+    let out: str = "{}"
+    if old is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if member(new, keys[i]).is_none() {
+                out = with_member(out, keys[i], std.json.encode(values[i]))
+            }
+        }
+    }
+    if new is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !(values[i] is .Null) {
+                out = with_member(out, keys[i], std.json.encode(values[i]))
+            }
+        }
+    }
+    out
+}
+
+priv fn save_meta(uid: str, data: Option<std.json.Value>) needs { sql.Db } fails { sql.Error } {
+    let .Some(d) = data else {
+        return
+    }
+    if !(d is .Object { .. }) {
+        return
+    }
+    let old: str = sql.scalar_opt<str>("SELECT data FROM _auth_user_meta WHERE user_id = ?", [sql.text(uid)])? ?? "{}"
+    let all: str = merge_meta(std.json.decode<std.json.Value>(old) ?? .Null, d)
+    let _ = sql.exec("INSERT INTO _auth_user_meta(user_id, data) VALUES(?, ?) ON CONFLICT(user_id) DO UPDATE SET data = excluded.data", [sql.text(uid), sql.text(all)])?
+}
+
+/// Applies `body` to the user. `session` is kept when a new password logs out the others.
+pub fn change_account(uid: str, body: AccountBody, session: str) -> Result<UserJson, AuthFail>
+    needs { sql.Db, crypto.Crypto, std.sys.Random }
+    fails { sql.Error, Oops }
+{
+    let .Some(u) = find_user_by_id(uid)? else {
+        return .Err(fail_auth(404, "user_not_found", "User not found"))
+    }
+    let email: str = u.email.clone()
+    if body.email is .Some(raw) {
+        email = std.text.ascii_lower_str(raw.trim())
+        if !email_ok(email) {
+            return .Err(fail_auth(400, "validation_failed", "Unable to validate email address: invalid format"))
+        }
+        if email != u.email {
+            if find_user_by_email(email)? is .Some(_) {
+                return .Err(fail_auth(422, "email_exists", "A user with this email address has already been registered"))
+            }
+        }
+    }
+    let salt: str = u.salt.clone()
+    let hash: str = u.password_hash.clone()
+    if body.password is .Some(p) {
+        if p.len() < 6 {
+            return .Err(fail_auth(422, "weak_password", "Password should be at least 6 characters."))
+        }
+        if hash_password(p, u.salt)? == u.password_hash {
+            return .Err(fail_auth(422, "same_password", "New password should be different from the old password."))
+        }
+        salt = random_hex(16)?
+        hash = hash_password(p, salt)?
+    }
+    let _ = sql.exec("UPDATE _auth_users SET email = ?, password_hash = ?, salt = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?", [sql.text(email), sql.text(hash), sql.text(salt), sql.text(uid)])?
+    if hash != u.password_hash {
+        end_sessions(uid, "others", session)?
+    }
+    save_meta(uid, body.data)?
+    save_meta(uid, body.user_metadata)?
+    let .Some(now) = get_user(uid)? else {
+        return .Err(fail_auth(404, "user_not_found", "User not found"))
+    }
+    .Ok(now)
+}
+
+/// Ends sessions of a user: this one (`local`), all but this one (`others`) or all (`global`).
+pub fn end_sessions(uid: str, scope: str, session: str) needs { sql.Db } fails { sql.Error } {
+    // Tokens from before v0.2 have no session, so `local` ends those too
+    let which: str = match scope {
+        "local" => "(session_id = ? OR session_id = '')",
+        "others" => "session_id <> ?",
+        _ => "? IS NOT NULL",
+    }
+    let _ = sql.exec("UPDATE _auth_refresh SET revoked = 1 WHERE user_id = ? AND $which", [sql.text(uid), sql.text(session)])?
+}
+
+priv fn create_account(body: AccountBody) -> Result<UserJson, AuthFail>
+    needs { sql.Db, crypto.Crypto, std.sys.Random }
+    fails { sql.Error, Oops }
+{
+    let email: str = std.text.ascii_lower_str((body.email ?? "").trim())
+    if !email_ok(email) {
+        return .Err(fail_auth(400, "validation_failed", "Unable to validate email address: invalid format"))
+    }
+    if find_user_by_email(email)? is .Some(_) {
+        return .Err(fail_auth(422, "email_exists", "A user with this email address has already been registered"))
+    }
+    // With no password given nobody knows it, until an admin sets one
+    let password: str = body.password ?? random_hex(24)?
+    if password.len() < 6 {
+        return .Err(fail_auth(422, "weak_password", "Password should be at least 6 characters."))
+    }
+    let id: str = save_user(email, password)?
+    save_meta(id, body.user_metadata)?
+    let .Some(u) = get_user(id)? else {
+        return .Err(fail_auth(500, "unexpected_failure", "user was not saved"))
+    }
+    .Ok(u)
+}
+
+priv fn user_answer(r: Result<UserJson, AuthFail>) -> http.Response {
+    match r {
+        .Ok(u) => json_response(200, std.json.encode(u)),
+        .Err(f) => auth_error(f),
+    }
+}
+
+priv fn number_in(pairs: [(str, str)], key: str, missing: u64, max: u64) -> u64 {
+    let n: u64 = std.num.parse_u64(http.Form.get_cloned(pairs, key) ?? "") ?? missing
+    if n == 0 { missing } else if n > max { max } else { n }
+}
+
+/// Handles the routes of [[more_routes]] under `/auth/v1`.
+pub fn handle_account(req: http.Request, caller: Caller, route: u32) -> http.Response
+    needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
+    fails { sql.Error, Oops }
+{
+    let body: AccountBody = AccountBody {}
+    if req.method() is .Put || req.method() is .Post {
+        body = std.json.decode_bytes<AccountBody>(req.body_bytes()) catch {
+            _ => return auth_error(fail_auth(400, "bad_json", "Could not read the request body")),
+        }
+    }
+    if route == MORE_FIRST {
+        if caller.uid.len() == 0 {
+            return auth_error(fail_auth(401, "no_authorization", "This endpoint requires a Bearer token"))
+        }
+        if body.password.is_some() {
+            if limit_ip("user ${caller.uid}", now_s())? is .Some(f) {
+                return auth_error(f)
+            }
+        }
+        return user_answer(change_account(caller.uid, body, caller.session)?)
+    }
+    if !is_service(caller) {
+        return auth_error(fail_auth(403, "not_admin", "User not allowed"))
+    }
+    let id: str = req.param(0) ?? ""
+    match route - MORE_FIRST {
+        1 => {
+            let pairs: Vec<(str, str)> = http.Form.parse(std.bytes.to_str(req.query()) ?? "")
+            let size: u64 = number_in(pairs, "per_page", 50, 1000)
+            let page: u64 = number_in(pairs, "page", 1, 1_000_000)
+            let users: Vec<str> = []
+            for u in sql.query_as<UserRow>("$USER_SQL ORDER BY u.created_at DESC, u.id LIMIT ? OFFSET ?", [sql.int(size.to_i64()), sql.int(((page - 1) * size).to_i64())])? {
+                users.push(std.json.encode(user_json(u)))
+            }
+            let total: i64 = sql.scalar<i64>("SELECT count(*) FROM _auth_users", [])?
+            let last: u64 = if total <= 0 { 1 } else { (total.to_u64() + size - 1) / size }
+            let link: str = "</admin/users?page=$last&per_page=$size>; rel=\"last\""
+            if page < last {
+                link = "</admin/users?page=${page + 1}&per_page=$size>; rel=\"next\", $link"
+            }
+            json_response(200, "{\"users\":${json_array(users)},\"aud\":\"authenticated\"}").with_header("X-Total-Count", "$total").with_header("Link", link)
+        }
+        2 => user_answer(create_account(body)?),
+        3 => {
+            match get_user(id)? {
+                .Some(u) => json_response(200, std.json.encode(u)),
+                .None => auth_error(fail_auth(404, "user_not_found", "User not found")),
+            }
+        }
+        4 => user_answer(change_account(id, body, "")?),
+        _ => {
+            if get_user(id)?.is_none() {
+                return auth_error(fail_auth(404, "user_not_found", "User not found"))
+            }
+            for t in ["_auth_refresh WHERE user_id", "_auth_user_meta WHERE user_id", "_auth_users WHERE id"] {
+                let _ = sql.exec("DELETE FROM $t = ?", [sql.text(id)])?
+            }
+            json_response(200, "{}")
+        }
+    }
+}

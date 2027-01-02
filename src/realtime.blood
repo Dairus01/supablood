@@ -67,11 +67,19 @@ pub struct WsMeta {
 pub struct RtInbox {
     pub metas: Vec<WsMeta> = []
     pub fresh: Vec<http.DetachedConn> = []
+    pub posts: Vec<Post> = []
 }
 
 pub struct WsConn {
+    pub id: i64
     pub fd: std.os.Fd
     pub rx: std.bytes.Bytes
+    /// Frames the socket has not taken yet.
+    pub tx: std.bytes.Bytes
+    /// The start of a message that comes in several frames, and its opcode.
+    pub part: std.bytes.Bytes
+    pub part_op: u8
+    pub chans: Vec<Chan>
     pub v2: bool
     pub caller: Caller
     pub subs: Vec<Sub>
@@ -87,8 +95,8 @@ pub fn install_triggers() needs { sql.Db } fails { sql.Error } {
             continue
         }
         let info: TableInfo = table_info(t)?
-        let new_obj: str = row_object("NEW", info.cols, info.bools)
-        let old_obj: str = row_object("OLD", info.cols, info.bools)
+        let new_obj: str = row_object("NEW", info)
+        let old_obj: str = row_object("OLD", info)
         let lit: str = sql_lit(t)
         let ti: str = qi("_rt_${t}_i")
         let tu: str = qi("_rt_${t}_u")
@@ -104,13 +112,14 @@ pub fn install_triggers() needs { sql.Db } fails { sql.Error } {
 }
 
 /// `json_object('a', NEW."a", ...)` for a trigger.
-pub fn row_object(side: str, cols: [str], bools: [str]) -> str {
+pub fn row_object(side: str, info: TableInfo) -> str {
+    let cols: Vec<str> = info.cols.clone()
     let s: str = "json_object("
     for i in 0..cols.len() {
         if i > 0 {
             s.push(", ")
         }
-        let c: str = json_col("${side}.${qi(cols[i])}", has_str(bools, cols[i]))
+        let c: str = json_col("${side}.${qi(cols[i])}", info, cols[i])
         s.push("${sql_lit(cols[i])}, $c")
     }
     s.push(")")
@@ -132,16 +141,41 @@ pub fn ok_reply(response: str) -> str {
     "{\"status\":\"ok\",\"response\":$response}"
 }
 
-/// Sends one text frame. A failed send marks the socket dead.
-pub fn ws_send(mut c: WsConn, text: str) needs { std.sys.Net } {
+/// Queues one frame and sends what the socket will take now.
+pub fn ws_frame(mut c: WsConn, opcode: u8, body: [u8]) needs { std.sys.Net } {
     if c.dead {
         return
     }
-    let body: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
-    let frame: std.bytes.Bytes = http.ws_encode_frame(true, 1u8, body.view_of(), .None)
-    match (try std.sys.Net.send(c.fd, frame.view_of())) {
-        .Ok(_) => (),
-        .Err(_) => { c.dead = true },
+    http.ws_encode_frame_into(mut c.tx, true, opcode, body, .None)
+    flush(mut c)
+}
+
+pub fn ws_send(mut c: WsConn, text: str) needs { std.sys.Net } {
+    ws_frame(mut c, 1u8, std.bytes.of_str(text))
+}
+
+/// Sends queued frames. A slow client keeps its place until too much is waiting for it.
+pub fn flush(mut c: WsConn) needs { std.sys.Net } {
+    let done: u64 = 0
+    while done < c.tx.len() {
+        match (try std.sys.Net.send_from(c.fd, c.tx, done)) {
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+                done += n
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    c.dead = true
+                }
+                break
+            },
+        }
+    }
+    c.tx.consume(done)
+    if c.tx.len() > UNSENT_MAX {
+        c.dead = true
     }
 }
 
@@ -150,8 +184,13 @@ pub fn ws_reply(mut c: WsConn, m: MsgRow, response: str) needs { std.sys.Net } {
     ws_send(mut c, text)
 }
 
+pub fn ws_refuse(mut c: WsConn, m: MsgRow, reason: str) needs { std.sys.Net } {
+    let text: str = phx_text(c.v2, m.join_ref ?? "", m.msg_ref ?? "", m.topic, "phx_reply", "{\"status\":\"error\",\"response\":{\"reason\":${std.json.encode(reason)}}}")
+    ws_send(mut c, text)
+}
+
 /// Reads the changes a `phx_join` payload asks for. Entries that are not objects are skipped.
-pub const SUBS_SQL: str = "SELECT coalesce(CAST(json_extract(value, '$.event') AS TEXT), '*') AS event, coalesce(CAST(json_extract(value, '$.table') AS TEXT), '') AS tbl, coalesce(CAST(json_extract(value, '$.filter') AS TEXT), '') AS filter, coalesce(CAST(json_extract(value, '$.schema') AS TEXT), '') AS schema FROM (SELECT key AS k, CASE WHEN type = 'object' THEN value ELSE NULL END AS value FROM json_each(?, '$.config.postgres_changes')) WHERE value IS NOT NULL ORDER BY k"
+pub const SUBS_SQL: str = "SELECT coalesce(CAST(json_extract(value, '$.event') AS TEXT), '*') AS event, coalesce(CAST(json_extract(value, '$.table') AS TEXT), '') AS tbl, coalesce(CAST(json_extract(value, '$.filter') AS TEXT), '') AS filter, coalesce(CAST(json_extract(value, '$.schema') AS TEXT), '') AS schema FROM (SELECT key AS k, CASE WHEN type = 'object' THEN value ELSE NULL END AS value FROM json_each(?, '$.config.postgres_changes')) WHERE value IS NOT NULL ORDER BY k LIMIT 100"
 
 /// The caller named by an access token, or `.None` when the token is not valid.
 pub fn caller_of_token(keys: Keys, token: str) -> Option<Caller> needs { crypto.Crypto, std.sys.Clock } {
@@ -170,7 +209,7 @@ pub fn token_in(payload: str) -> Option<str> needs { sql.Db } fails { sql.Error 
 }
 
 /// Handles one message from a client.
-pub fn on_message(mut c: WsConn, text: str, keys: Keys, mut next_sub: i64) needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Net } fails { sql.Error } {
+pub fn on_message(mut c: WsConn, text: str, keys: Keys, rules: [Rule], mut next_sub: i64, mut turn: Turn) needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Net, std.sys.Random } fails { sql.Error } {
     let .Some(m) = sql.query_opt<MsgRow>(MSG_SQL, [sql.text(text)])? else {
         return
     }
@@ -180,7 +219,21 @@ pub fn on_message(mut c: WsConn, text: str, keys: Keys, mut next_sub: i64) needs
                 c.caller = who
             }
         }
-        drop_topic(mut c, m.topic)
+        drop_topic(mut c, m.topic, mut turn)
+        if c.chans.len() >= CHANNELS_MAX {
+            ws_refuse(mut c, m, "Too many channels")
+            return
+        }
+        let payload: std.json.Value = std.json.decode<std.json.Value>(m.payload) ?? .Null
+        let spare: str = random_hex(16) ?? "client-${c.id}"
+        let .Some(ch) = open_chan(m.topic, payload, rules, c.caller, spare) else {
+            ws_refuse(mut c, m, "Unauthorized: You do not have permissions to read from this Channel topic")
+            return
+        }
+        if ch.presence {
+            turn.states.push(m.topic.clone())
+        }
+        c.chans.push(ch)
         let rows: Vec<SubRow> = sql.query_as<SubRow>(SUBS_SQL, [sql.text(m.payload)])?
         let jref: str = match m.join_ref {
             .Some(j) => j.clone(),
@@ -207,18 +260,83 @@ pub fn on_message(mut c: WsConn, text: str, keys: Keys, mut next_sub: i64) needs
         if token_in(m.payload)? is .Some(tok) {
             if caller_of_token(keys, tok) is .Some(who) {
                 c.caller = who
+                for i in 0..c.chans.len() {
+                    settle_chan(mut c.chans[i], rules, c.caller)
+                }
             }
         }
         ws_reply(mut c, m, "{}")
         return
     }
+    if m.event == "broadcast" || m.event == "presence" {
+        let payload: std.json.Value = std.json.decode<std.json.Value>(m.payload) ?? .Null
+        for i in 0..c.chans.len() {
+            if c.chans[i].topic != m.topic {
+                continue
+            }
+            if m.event == "presence" {
+                next_sub += 1
+                if on_presence(mut c.chans[i], payload, "p$next_sub", mut turn) {
+                    ws_reply(mut c, m, "{}")
+                } else {
+                    ws_refuse(mut c, m, "This presence is not allowed")
+                }
+                return
+            }
+            let cast: Option<Cast> = if c.chans[i].sends { cast_of(c.id, m.topic, c.chans[i].private, payload) } else { .None }
+            let ack: bool = c.chans[i].ack
+            if cast is .Some(good) {
+                turn.casts.push(good)
+                if ack {
+                    ws_reply(mut c, m, "{}")
+                }
+            } else if ack {
+                ws_refuse(mut c, m, "This broadcast is not allowed")
+            }
+            return
+        }
+        ws_refuse(mut c, m, "unmatched topic")
+        return
+    }
     if m.event == "phx_leave" {
-        drop_topic(mut c, m.topic)
+        drop_topic(mut c, m.topic, mut turn)
     }
     ws_reply(mut c, m, "{}")
 }
 
-pub fn drop_topic(mut c: WsConn, topic: str) {
+/// Handles one binary message, which can only be a broadcast.
+pub fn on_binary(mut c: WsConn, raw: [u8], mut turn: Turn) needs { std.sys.Net } {
+    let .Some(p) = read_push(raw) else {
+        return
+    }
+    let m: MsgRow = MsgRow { join_ref: .Some(p.join_ref.clone()), msg_ref: .Some(p.msg_ref.clone()), topic: p.topic.clone(), event: "broadcast", payload: "" }
+    for i in 0..c.chans.len() {
+        if c.chans[i].topic != p.topic {
+            continue
+        }
+        let ack: bool = c.chans[i].ack
+        if c.chans[i].sends {
+            turn.casts.push(Cast { from: c.id, topic: p.topic.clone(), private: c.chans[i].private, event: p.event.clone(), payload: p.payload.clone(), binary: p.binary })
+            if ack {
+                ws_reply(mut c, m, "{}")
+            }
+        } else if ack {
+            ws_refuse(mut c, m, "This broadcast is not allowed")
+        }
+        return
+    }
+}
+
+pub fn drop_topic(mut c: WsConn, topic: str, mut turn: Turn) {
+    let stay: Vec<Chan> = []
+    for ch in std.mem.take(mut c.chans) {
+        if ch.topic == topic {
+            note_leave(mut turn, ch)
+        } else {
+            stay.push(ch.clone())
+        }
+    }
+    c.chans = stay
     let kept: Vec<Sub> = []
     let old: Vec<Sub> = std.mem.take(mut c.subs)
     for s in move old {
@@ -230,12 +348,14 @@ pub fn drop_topic(mut c: WsConn, topic: str) {
 }
 
 /// Reads what the socket has and answers each complete frame.
-pub fn pump(mut c: WsConn, keys: Keys, mut next_sub: i64) needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Net } fails { sql.Error } {
+pub fn pump(mut c: WsConn, keys: Keys, rules: [Rule], mut next_sub: i64, mut turn: Turn) needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Net, std.sys.Random } fails { sql.Error } {
     if c.dead {
         return
     }
+    flush(mut c)
     let reads: u64 = 0
-    while reads < 16 {
+    // Reading waits while a full message is already here, so a flood cannot fill the memory
+    while reads < 16 && c.rx.len() < 2 * WS_MAX {
         reads += 1
         match (try std.sys.Net.recv_upto(c.fd, mut c.rx, 65536u64)) {
             .Ok(n) => {
@@ -253,24 +373,38 @@ pub fn pump(mut c: WsConn, keys: Keys, mut next_sub: i64) needs { sql.Db, crypto
         }
     }
     let frames: u64 = 0
-    while frames < 64 {
+    while frames < 256 {
         frames += 1
-        match http.ws_decode_frame(c.rx.view_of(), 1048576u64) {
+        match http.ws_decode_frame(c.rx.view_of(), WS_MAX) {
             .Incomplete => break,
             .Frame { frame, consumed } => {
                 c.rx.consume(consumed)
-                if frame.opcode == 1u8 {
-                    let text: str = std.bytes.to_str(frame.payload.view_of()) ?? ""
-                    on_message(mut c, text, keys, mut next_sub)?
-                } else if frame.opcode == 9u8 {
-                    let pong: std.bytes.Bytes = http.ws_encode_frame(true, 10u8, frame.payload.view_of(), .None)
-                    match (try std.sys.Net.send(c.fd, pong.view_of())) {
-                        .Ok(_) => (),
-                        .Err(_) => { c.dead = true },
+                if frame.opcode <= 2u8 {
+                    // A message may come in parts: the first names its kind, the rest have opcode 0
+                    if (frame.opcode == 0u8) != (c.part_op != 0u8) || c.part.len() + frame.payload.len() > WS_MAX {
+                        c.dead = true
+                        break
                     }
+                    if frame.opcode != 0u8 {
+                        c.part_op = frame.opcode
+                    }
+                    c.part.push_bytes(frame.payload)
+                    if !frame.fin {
+                        continue
+                    }
+                    let whole: Vec<u8> = c.part.view_of().to_vec()
+                    let kind: u8 = c.part_op
+                    c.part.consume(whole.len())
+                    c.part_op = 0u8
+                    if kind == 1u8 {
+                        on_message(mut c, std.bytes.to_str(whole) ?? "", keys, rules, mut next_sub, mut turn)?
+                    } else {
+                        on_binary(mut c, whole, mut turn)
+                    }
+                } else if frame.opcode == 9u8 {
+                    ws_frame(mut c, 10u8, frame.payload)
                 } else if frame.opcode == 8u8 {
-                    let bye: std.bytes.Bytes = http.ws_encode_frame(true, 8u8, frame.payload.view_of(), .None)
-                    let _ = try std.sys.Net.send(c.fd, bye.view_of())
+                    ws_frame(mut c, 8u8, frame.payload)
                     c.dead = true
                     break
                 }
@@ -321,7 +455,7 @@ pub fn visible(rules: [Rule], caller: Caller, table: str, op: str, row: str, fil
     }
     s.push(" FROM (SELECT ? AS r)) AS ${qi(table)}")
     let params: Vec<sql.Val> = [sql.text(row)]
-    push_where(mut s, mut params, filters, guard)
+    push_where(mut s, mut params, Plan { filters }, guard)
     let n: i64 = sql.scalar<i64>(s, params)?
     n > 0
 }
@@ -401,7 +535,7 @@ pub fn broadcast(mut conns: Vec<WsConn>, ch: ChangeRow, rules: [Rule]) needs { s
 
 pub fn close_all(move conns: Vec<WsConn>) needs { std.sys.Net } {
     for c in move conns {
-        let WsConn { fd, rx: _, v2: _, caller: _, subs: _, dead: _ } = move c
+        let WsConn { fd, .. } = move c
         std.sys.Net.close_quiet(move fd)
     }
 }
@@ -409,7 +543,7 @@ pub fn close_all(move conns: Vec<WsConn>) needs { std.sys.Net } {
 /// Serves REST, auth and realtime on one port. It runs the HTTP server's reactor itself so it
 /// can keep the WebSocket sockets the server hands over and send them changes between turns.
 pub fn serve_realtime(port: u16, keys: Keys, rules: [Rule], inbox: std.sync.Shared<std.sync.Mutex<RtInbox>>)
-    needs { http.StreamApp, sql.Db, crypto.Crypto, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { http.StreamApp, sql.Db, crypto.Crypto, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, http.RouteConflict, sql.Error }
 {
     let router: http.Router = http.compile_stream_app()?
@@ -425,6 +559,9 @@ pub fn serve_realtime(port: u16, keys: Keys, rules: [Rule], inbox: std.sync.Shar
     let metas: Vec<WsMeta> = []
     let last: i64 = sql.scalar<i64>("SELECT coalesce(max(id), 0) FROM _realtime_changes", [])?
     let next_sub: i64 = 1
+    let cleared: i64 = sql.scalar<i64>("SELECT coalesce(min(id), 1) - 1 FROM _realtime_changes", [])?
+    let clear_at: u64 = 0
+    let next_conn: i64 = 1
     while true {
         let ms: u64 = std.sys.Clock.now() / 1_000_000
         let cap: u64 = if conns.len() > 0 { 25u64 } else { 250u64 }
@@ -455,7 +592,8 @@ pub fn serve_realtime(port: u16, keys: Keys, rules: [Rule], inbox: std.sync.Shar
                 .Ok((fd, buf)) => {
                     let _ = try std.sys.Net.set_nonblocking(fd, true)
                     let subs: Vec<Sub> = []
-                    conns.push(WsConn { fd: move fd, rx: move buf, v2, caller, subs, dead: false })
+                    conns.push(WsConn { id: next_conn, fd: move fd, rx: move buf, tx: std.bytes.Bytes.with_capacity(0), part: std.bytes.Bytes.with_capacity(0), part_op: 0u8, chans: [], v2, caller, subs, dead: false })
+                    next_conn += 1
                 },
                 .Err(back) => http.DetachedConn.close(move back),
             }
@@ -463,8 +601,16 @@ pub fn serve_realtime(port: u16, keys: Keys, rules: [Rule], inbox: std.sync.Shar
 
         for i in 0..conns.len() {
             // One client's trouble closes that client's socket and nothing else.
-            if (try pump(mut conns[i], keys, mut next_sub)) is .Err(_) {
+            let turn: Turn = Turn {}
+            if (try pump(mut conns[i], keys, rules, mut next_sub, mut turn)) is .Err(_) {
                 conns[i].dead = true
+            }
+            settle_turn(mut conns, i, turn)
+        }
+        let posts: Vec<Post> = std.sync.Shared.with_mutex(inbox, |mut st: RtInbox| -> Vec<Post> { std.mem.take(mut st.posts) })
+        for p in posts {
+            if !p.cast.private || channel_ok(rules, p.caller, "insert", p.cast.topic, "broadcast") {
+                deliver(mut conns, p.cast)
             }
         }
 
@@ -477,8 +623,12 @@ pub fn serve_realtime(port: u16, keys: Keys, rules: [Rule], inbox: std.sync.Shar
                 let _ = try broadcast(mut conns, ch, rules)
             }
         }
-        if changes.len() > 0 {
-            let _ = try sql.exec("DELETE FROM _realtime_changes WHERE id <= ?", [sql.int(last)])
+        // Sent changes are cleared together, and in pieces so a big import holds nobody up
+        if last > cleared && ms >= clear_at {
+            let upto: i64 = if last - cleared > 1000 { cleared + 1000 } else { last }
+            let _ = try sql.exec("DELETE FROM _realtime_changes WHERE id <= ?", [sql.int(upto)])
+            cleared = upto
+            clear_at = ms + (if upto < last { 20 } else { 3000 })
         }
 
         let i: u64 = conns.len()
@@ -488,8 +638,13 @@ pub fn serve_realtime(port: u16, keys: Keys, rules: [Rule], inbox: std.sync.Shar
                 let c: WsConn = conns.swap_remove(i) catch {
                     _ => break,
                 }
-                let WsConn { fd, rx: _, v2: _, caller: _, subs: _, dead: _ } = move c
+                let WsConn { fd, chans, .. } = move c
                 std.sys.Net.close_quiet(move fd)
+                let gone: Turn = Turn {}
+                for ch in chans {
+                    note_leave(mut gone, ch)
+                }
+                settle_turn(mut conns, 0, gone)
             }
         }
     }
@@ -504,6 +659,9 @@ pub layer Realtime(router: http.Router, keys: Keys, inbox: std.sync.Shared<std.s
             b.add_endpoint(rts[i], i.to_u32())?
         }
         b.add_stream(.Get, "/realtime/v1/websocket", WS_ROUTE)?
+        b.add_endpoint(http.post_route("/realtime/v1/api/broadcast"), CAST_ROUTE)?
+        b.add_endpoint(http.post_route("/realtime/v1/api/broadcast/{topic}/events/{event}"), CAST_ONE_ROUTE)?
+        b.add_endpoint(http.route(.Options, "/realtime/v1/api/*rest"), CAST_ONE_ROUTE + 1)?
     }
 
     fn check_head(req: http.Request) -> http.HeadVerdict {
@@ -511,6 +669,13 @@ pub layer Realtime(router: http.Router, keys: Keys, inbox: std.sync.Shared<std.s
     }
 
     fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        if req.route_id() >= CAST_ROUTE && req.route_id() <= CAST_ONE_ROUTE + 1 {
+            let posts: Vec<Post> = []
+            let ans: http.Response = read_posts(keys, req, mut posts)
+            std.sync.Shared.with_mutex(inbox, |mut st: RtInbox| { st.posts.append_move(move posts) })
+            http.write_response(mut tx, add_cors(ans), date, close, .Full)
+            return .Respond
+        }
         if req.route_id() != WS_ROUTE || http.unmatched_response(req) is .Some(_) {
             let _ = http.response_service(router, mut req, date, mut tx)
             return .Respond
@@ -530,7 +695,6 @@ pub layer Realtime(router: http.Router, keys: Keys, inbox: std.sync.Shared<std.s
         }
         let meta: WsMeta = WsMeta { slot: id.slot, gen: id.gen, v2: vsn == "2.0.0", role: who.role.clone(), uid: who.uid.clone() }
         std.sync.Shared.with_mutex(inbox, |mut st: RtInbox| { st.metas.push(move meta) })
-        let _ = close
         .UpgradeDetach
     }
 

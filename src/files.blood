@@ -1,0 +1,409 @@
+/// More of the Storage API: signed URLs, move, copy, info and the newer list call.
+namespace supablood
+
+/// The first route id in [[file_routes]]. The first two need no api key: their token is the key.
+pub const FILES_FIRST: u32 = 38
+
+/// Ten years, in seconds.
+pub const SIGN_MAX: i64 = 315_360_000
+
+/// What a signed URL allows. It is signed with its own key, so it can never be used to log in.
+@derive(std.Json)
+pub struct SignClaims {
+    pub url: str
+    pub kind: str
+    pub exp: i64
+    pub iat: i64
+    pub owner: str = ""
+    pub upsert: bool = false
+}
+
+@derive(std.Json)
+pub struct SignBody {
+    pub expiresIn: i64 = 0
+    pub paths: Vec<str> = []
+}
+
+/// The right to upload one file, taken from a signed upload URL.
+pub struct Grant {
+    pub owner: Option<str>
+    pub upsert: bool
+}
+
+@derive(sql.Row)
+pub struct MoveBody {
+    pub bucket: str
+    pub src: str
+    pub dst: str
+    pub dst_bucket: str
+}
+
+@derive(sql.Row)
+pub struct SizeRow {
+    pub id: str
+    pub owner: Option<str>
+    pub size: i64
+    pub content_type: str
+}
+
+@derive(sql.Row)
+pub struct EntryRow {
+    pub folder: i64
+    pub j: str
+}
+
+pub fn file_routes() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/storage/v1/object/sign/{bucket}/*path"),
+        http.put_route("/storage/v1/object/upload/sign/{bucket}/*path"),
+        http.post_route("/storage/v1/object/sign/{bucket}/*path"),
+        http.post_route("/storage/v1/object/sign/{bucket}"),
+        http.post_route("/storage/v1/object/upload/sign/{bucket}/*path"),
+        http.post_route("/storage/v1/object/move"),
+        http.post_route("/storage/v1/object/copy"),
+        http.get_route("/storage/v1/object/info/{bucket}/*path"),
+        http.post_route("/storage/v1/object/list-v2/{bucket}"),
+    ]
+}
+
+priv fn sign_secret(secret: str) -> str {
+    "signed-url:$secret"
+}
+
+pub fn sign_url(secret: str, claims: SignClaims) -> str needs { crypto.Crypto } fails { Oops } {
+    let t: str = try {
+        let key: jwt.SigningKey = jwt.SigningKey.hs256(std.bytes.of_str(sign_secret(secret)))?
+        jwt.sign_typed(jwt.Header.with_typ(.HS256, "JWT"), claims, key)?
+    } catch {
+        e => fail Oops { message: "could not sign the URL: ${std.text.show(e)}" },
+    }
+    t
+}
+
+/// The claims of a signed URL, when its token is genuine, in date and made for `url` and `kind`.
+pub fn read_signed(secret: str, token: str, kind: str, url: str, now: i64) -> Option<SignClaims> needs { crypto.Crypto } {
+    let t: jwt.TypedToken<SignClaims> = try {
+        let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(sign_secret(secret)))?
+        let policy: jwt.Validation = jwt.Validation { allowed_algorithms: jwt.AlgorithmSet.only(.HS256), now, audience: .Any }
+        jwt.verify_typed<SignClaims>(token, key, policy)?
+    } catch {
+        _ => return .None,
+    }
+    if t.payload.kind != kind || t.payload.url != url {
+        return .None
+    }
+    .Some(t.payload)
+}
+
+priv fn query_of(req: http.Request, key: str) -> Option<str> {
+    http.Form.get_cloned(http.Form.parse(std.bytes.to_str(req.query()) ?? ""), key)
+}
+
+priv fn size_row(bucket: str, name: str) -> Option<SizeRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<SizeRow>("SELECT id, owner, size, content_type FROM _storage_objects WHERE bucket = ? AND name = ?", [sql.text(bucket), sql.text(name)])?
+}
+
+/// The file's row, when it exists and `caller` may do `op` on it.
+priv fn allowed_row(rules: [Rule], caller: Caller, op: str, bucket: str, name: str) -> Option<SizeRow> needs { sql.Db } fails { sql.Error } {
+    let .Some(r) = size_row(bucket, name)? else {
+        return .None
+    }
+    if !obj_allowed(rules, caller, op, r.id, bucket, name, r.owner)? {
+        return .None
+    }
+    .Some(r)
+}
+
+/// The routes that carry their own token instead of an api key.
+pub fn handle_signed(secret: str, req: http.Request, route: u32) -> http.Response
+    needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
+    fails { sql.Error, Oops }
+{
+    let bucket: str = req.param(0) ?? ""
+    let .Some(name) = clean_object_name(req.param(1) ?? "") else {
+        return st_error(400, "InvalidKey", "The object name is not valid")
+    }
+    let kind: str = if route == FILES_FIRST { "read" } else { "upload" }
+    let .Some(c) = read_signed(secret, query_of(req, "token") ?? "", kind, "$bucket/$name", now_s()) else {
+        return st_error(400, "InvalidJWT", "The token is not valid for this file, or has expired")
+    }
+    if kind == "read" {
+        let .Some(f) = read_file(bucket, name)? else {
+            return st_not_found()
+        }
+        return file_response(req, move f)
+    }
+    let nobody: Caller = Caller { role: "anon", uid: "" }
+    let owner: Option<str> = if c.owner.len() == 0 { .None } else { .Some(c.owner.clone()) }
+    handle_upload(req, nobody, [], bucket, name, false, .Some(Grant { owner, upsert: c.upsert }))?
+}
+
+/// Moves or copies one file.
+priv fn relocate(req: http.Request, caller: Caller, rules: [Rule], copy: bool) -> http.Response
+    needs { sql.Db, std.sys.Random }
+    fails { sql.Error, Oops }
+{
+    let text: str = std.bytes.to_str(req.body_bytes()) ?? ""
+    let .Some(m) = sql.query_opt<MoveBody>("SELECT coalesce(CAST(json_extract(b, '$.bucketId') AS TEXT), '') AS bucket, coalesce(CAST(json_extract(b, '$.sourceKey') AS TEXT), '') AS src, coalesce(CAST(json_extract(b, '$.destinationKey') AS TEXT), '') AS dst, coalesce(CAST(json_extract(b, '$.destinationBucket') AS TEXT), CAST(json_extract(b, '$.bucketId') AS TEXT), '') AS dst_bucket FROM (SELECT ? AS b) WHERE json_valid(b)", [sql.text(text)])? else {
+        return st_error(400, "invalid_json", "The body is not valid JSON")
+    }
+    let .Some(src) = clean_object_name(m.src) else {
+        return st_error(400, "InvalidKey", "sourceKey is not valid")
+    }
+    let .Some(dst) = clean_object_name(m.dst) else {
+        return st_error(400, "InvalidKey", "destinationKey is not valid")
+    }
+    let .Some(row) = allowed_row(rules, caller, "select", m.bucket, src)? else {
+        return st_not_found()
+    }
+    let .Some(to) = bucket_row(m.dst_bucket)? else {
+        return st_error(404, "Bucket not found", "Bucket not found")
+    }
+    if to.file_size_limit is .Some(limit) {
+        if row.size > limit {
+            return st_error(413, "Payload too large", "The object exceeded the maximum allowed size")
+        }
+    }
+    if !mime_ok(to.allowed_mime_types, row.content_type)? {
+        return st_error(415, "invalid_mime_type", "mime type ${row.content_type} is not supported")
+    }
+    if size_row(m.dst_bucket, dst)? is .Some(_) {
+        return st_error(409, "Duplicate", "The resource already exists")
+    }
+    let key: str = std.json.encode("${m.dst_bucket}/$dst")
+    if copy {
+        let id: str = new_uuid()?
+        if !obj_allowed(rules, caller, "insert", id, m.dst_bucket, dst, owner_of(caller))? {
+            return st_denied()
+        }
+        let _ = sql.exec("INSERT INTO _storage_objects (id, bucket, name, owner, content_type, cache_control, size, data) SELECT ?, ?, ?, ?, content_type, cache_control, size, data FROM _storage_objects WHERE id = ?", [sql.text(id), sql.text(m.dst_bucket), sql.text(dst), opt_text(owner_of(caller)), sql.text(row.id)])?
+        return json_response(200, "{\"Id\":${std.json.encode(id)},\"Key\":$key}")
+    }
+    // The update rule must allow the file both where it is and where it goes
+    if !obj_allowed(rules, caller, "update", row.id, m.bucket, src, row.owner)? || !obj_allowed(rules, caller, "update", row.id, m.dst_bucket, dst, row.owner)? {
+        return st_denied()
+    }
+    let _ = sql.exec("UPDATE _storage_objects SET bucket = ?, name = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?", [sql.text(m.dst_bucket), sql.text(dst), sql.text(row.id)])?
+    json_response(200, "{\"message\":\"Successfully moved\",\"Id\":${std.json.encode(row.id)},\"Key\":$key}")
+}
+
+/// `list-v2`: a flat list of keys, or one folder level when `with_delimiter` is set.
+priv fn list_v2(req: http.Request, caller: Caller, rules: [Rule], bucket: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if bucket_row(bucket)? is .None {
+        return st_error(404, "Bucket not found", "Bucket not found")
+    }
+    let text: str = std.bytes.to_str(req.body_bytes()) ?? "{}"
+    let .Some(lb) = sql.query_opt<ListBody>("SELECT coalesce(CAST(json_extract(b, '$.prefix') AS TEXT), '') AS prefix, coalesce(CAST(json_extract(b, '$.limit') AS INTEGER), 1000) AS lim, coalesce(CAST(json_extract(b, '$.cursor') AS INTEGER), 0) AS off, coalesce(CAST(json_extract(b, '$.sortBy.column') AS TEXT), 'name') AS sort_col, coalesce(CAST(json_extract(b, '$.sortBy.order') AS TEXT), 'asc') AS sort_dir, CASE WHEN json_extract(b, '$.with_delimiter') THEN '/' ELSE '' END AS search FROM (SELECT ? AS b) WHERE json_valid(b)", [sql.text(text)])? else {
+        return st_error(400, "invalid_json", "The body is not valid JSON")
+    }
+    let guard: str = guard_for(rules, "storage_objects", "select", caller)
+    let w: str = if guard.len() == 0 { "1" } else { guard.clone() }
+    let col: str = if lb.sort_col == "created_at" { "ca" } else if lb.sort_col == "updated_at" { "ua" } else { "name" }
+    let dir: str = if std.text.ascii_lower_str(lb.sort_dir) == "desc" { "DESC" } else { "ASC" }
+    let lim: i64 = if lb.lim <= 0 || lb.lim > 1000 { 1000 } else { lb.lim }
+    let off: i64 = if lb.off < 0 || lb.off > 1_000_000_000 { 0 } else { lb.off }
+    let r: str = "(SELECT substr(name, length(?) + 1) AS rest, * FROM (SELECT id, bucket AS bucket_id, name, owner, content_type, cache_control, size, created_at, updated_at FROM _storage_objects WHERE bucket = ?) AS storage_objects WHERE ($w) AND substr(name, 1, length(?)) = ?)"
+    let params: Vec<sql.Val> = [sql.text(lb.prefix), sql.text(bucket), sql.text(lb.prefix), sql.text(lb.prefix)]
+    let object: str = "SELECT 0 AS folder, name, json_object('id', id, 'name', name, 'key', name, 'created_at', created_at, 'updated_at', updated_at, 'last_accessed_at', updated_at, 'metadata', json_object('eTag', '\"' || id || '-' || updated_at || '\"', 'size', size, 'mimetype', content_type, 'cacheControl', cache_control, 'lastModified', updated_at, 'contentLength', size, 'httpStatusCode', 200)) AS j, created_at AS ca, updated_at AS ua FROM $r"
+    let from: str = object.clone()
+    if lb.search.len() > 0 {
+        from = "SELECT 1 AS folder, n AS name, json_object('name', n, 'key', n) AS j, '' AS ca, '' AS ua FROM (SELECT DISTINCT ? || substr(rest, 1, instr(rest, '/')) AS n FROM $r WHERE instr(rest, '/') > 0) UNION ALL $object WHERE instr(rest, '/') = 0"
+        let all: Vec<sql.Val> = [sql.text(lb.prefix)]
+        for _i in 0..2 {
+            for p in [sql.text(lb.prefix), sql.text(bucket), sql.text(lb.prefix), sql.text(lb.prefix)] {
+                all.push(p.clone())
+            }
+        }
+        params = all
+    }
+    params.push(sql.int(lim + 1))
+    params.push(sql.int(off))
+    let rows: Vec<EntryRow> = sql.query_as<EntryRow>("SELECT folder, j FROM ($from) ORDER BY $col $dir, name ASC LIMIT ? OFFSET ?", params)?
+    let more: bool = rows.len().to_i64() > lim
+    let folders: Vec<str> = []
+    let objects: Vec<str> = []
+    for i in 0..rows.len() {
+        if i.to_i64() >= lim {
+            break
+        }
+        if rows[i].folder == 1 {
+            folders.push(rows[i].j.clone())
+        } else {
+            objects.push(rows[i].j.clone())
+        }
+    }
+    let next: str = if more { ",\"nextCursor\":\"${off + lim}\"" } else { "" }
+    json_response(200, "{\"hasNext\":$more,\"folders\":${json_array(folders)},\"objects\":${json_array(objects)}$next}")
+}
+
+/// The routes of [[file_routes]] that need an api key.
+pub fn handle_files(secret: str, req: http.Request, caller: Caller, rules: [Rule], route: u32) -> http.Response
+    needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock }
+    fails { sql.Error, Oops }
+{
+    let n: u32 = route - FILES_FIRST
+    if n == 5 || n == 6 {
+        return relocate(req, caller, rules, n == 6)?
+    }
+    let bucket: str = req.param(0) ?? ""
+    if n == 8 {
+        return list_v2(req, caller, rules, bucket)?
+    }
+    let now: i64 = now_s()
+    let body: SignBody = SignBody {}
+    if n == 2 || n == 3 {
+        body = std.json.decode_bytes<SignBody>(req.body_bytes()) catch {
+            _ => return st_error(400, "invalid_json", "The body needs expiresIn, in seconds"),
+        }
+        if body.expiresIn <= 0 || body.expiresIn > SIGN_MAX {
+            return st_error(400, "InvalidRequest", "expiresIn must be a number of seconds above 0")
+        }
+    }
+    if n == 3 {
+        if body.paths.len() > 1000 {
+            return st_error(400, "InvalidRequest", "At most 1000 paths can be signed at once")
+        }
+        let out: Vec<str> = []
+        for p in body.paths {
+            let url: str = "null"
+            let error: str = "\"Either the object does not exist or you do not have access to it\""
+            if clean_object_name(p) is .Some(name) {
+                if allowed_row(rules, caller, "select", bucket, name)? is .Some(_) {
+                    let token: str = sign_url(secret, SignClaims { url: "$bucket/$name", kind: "read", exp: now + body.expiresIn, iat: now })?
+                    url = std.json.encode("/object/sign/$bucket/$name?token=$token")
+                    error = "null"
+                }
+            }
+            out.push("{\"error\":$error,\"path\":${std.json.encode(p)},\"signedURL\":$url}")
+        }
+        return json_response(200, json_array(out))
+    }
+    let .Some(name) = clean_object_name(req.param(1) ?? "") else {
+        return st_error(400, "InvalidKey", "The object name is not valid")
+    }
+    if n == 4 {
+        if bucket_row(bucket)? is .None {
+            return st_error(404, "Bucket not found", "Bucket not found")
+        }
+        let upsert: bool = std.text.ascii_lower_str(req.header("x-upsert") ?? "false") == "true"
+        let owner: Option<str> = owner_of(caller)
+        match size_row(bucket, name)? {
+            .Some(r) => {
+                if !upsert {
+                    return st_error(409, "Duplicate", "The resource already exists")
+                }
+                if !obj_allowed(rules, caller, "update", r.id, bucket, name, r.owner)? {
+                    return st_denied()
+                }
+            }
+            .None => {
+                if !obj_allowed(rules, caller, "insert", new_uuid()?, bucket, name, owner)? {
+                    return st_denied()
+                }
+            }
+        }
+        let token: str = sign_url(secret, SignClaims { url: "$bucket/$name", kind: "upload", exp: now + 7200, iat: now, owner: owner ?? "", upsert })?
+        let url: str = std.json.encode("/object/upload/sign/$bucket/$name?token=$token")
+        return json_response(200, "{\"url\":$url,\"token\":${std.json.encode(token)}}")
+    }
+    if allowed_row(rules, caller, "select", bucket, name)? is .None {
+        return st_not_found()
+    }
+    if n == 2 {
+        let token: str = sign_url(secret, SignClaims { url: "$bucket/$name", kind: "read", exp: now + body.expiresIn, iat: now })?
+        return json_response(200, "{\"signedURL\":${std.json.encode("/object/sign/$bucket/$name?token=$token")}}")
+    }
+    let .Some(r) = sql.query_opt<JRow>("SELECT json_object('id', id, 'name', name, 'version', id || '-' || updated_at, 'bucket_id', bucket, 'size', size, 'content_type', content_type, 'cache_control', cache_control, 'etag', '\"' || id || '-' || updated_at || '\"', 'metadata', json('{}'), 'last_modified', updated_at, 'created_at', created_at) AS j FROM _storage_objects WHERE bucket = ? AND name = ?", [sql.text(bucket), sql.text(name)])? else {
+        return st_not_found()
+    }
+    json_response(200, r.j)
+}
+
+/// The part of a file that `Range: bytes=0-99` asks for, as first and last byte.
+/// `.None` means the whole file, and `.Some(.None)` a range the file does not have.
+pub fn parse_range(raw: str, size: u64) -> Option<Option<(u64, u64)>> {
+    if !raw.starts_with("bytes=") || raw.contains(",") {
+        return .None
+    }
+    let spec: str = raw[6..].trim()
+    let dash: u64 = spec.find("-") catch {
+        _ => return .None,
+    }
+    let a: Option<u64> = try std.num.parse_u64(spec[0..dash])
+    let b: Option<u64> = try std.num.parse_u64(spec[dash + 1..])
+    if dash == 0 {
+        let .Some(tail) = b else {
+            return .None
+        }
+        if tail == 0 || size == 0 {
+            return .Some(.None)
+        }
+        return .Some(.Some((if tail >= size { 0 } else { size - tail }, size - 1)))
+    }
+    let .Some(first) = a else {
+        return .None
+    }
+    if spec.len() > dash + 1 && b.is_none() {
+        return .None
+    }
+    if first >= size {
+        return .Some(.None)
+    }
+    let last: u64 = b ?? size - 1
+    if last < first {
+        return .None
+    }
+    .Some(.Some((first, if last >= size { size - 1 } else { last })))
+}
+
+/// `name` for a header: everything but plain letters and digits is percent encoded.
+pub fn pct_encode(name: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out: str = ""
+    for b in std.bytes.of_str(name) {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_' {
+            out.push(std.bytes.to_str([b]) ?? "")
+        } else {
+            let hi: u64 = (b / 16u8).to_u64()
+            let lo: u64 = (b % 16u8).to_u64()
+            out.push("%${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        }
+    }
+    out
+}
+
+/// A file as an HTTP answer. Uploaded pages and drawings can hold scripts, so those are sent in a
+/// sandbox where they cannot act as this site.
+pub fn file_response(req: http.Request, move f: FileRow) -> http.Response {
+    let ctype: str = f.content_type.clone()
+    let etag: str = "\"${f.etag}\""
+    let size: u64 = f.data.len()
+    let out: http.Response = http.Response.no_content()
+    if (req.header("if-none-match") ?? "") == etag {
+        out = http.Response.bytes(304, [])
+    } else if parse_range(req.header("range") ?? "", size) is .Some(part) {
+        match part {
+            .Some((a, b)) => {
+                out = http.Response.bytes(206, f.data[a..b + 1].to_vec()).with_header("Content-Range", "bytes $a-$b/$size")
+            }
+            .None => return st_error(416, "InvalidRange", "The file does not have that range").with_header("Content-Range", "bytes */$size"),
+        }
+    } else {
+        out = http.Response.bytes(200, f.data.clone())
+    }
+    out = out.with_content_type(ctype)
+        .with_header("Cache-Control", f.cache_control)
+        .with_header("ETag", etag)
+        .with_header("Last-Modified", f.modified)
+        .with_header("Accept-Ranges", "bytes")
+        .with_header("X-Content-Type-Options", "nosniff")
+    let kind: str = std.text.ascii_lower_str(ctype)
+    if kind.contains("html") || kind.contains("xml") || kind.contains("svg") {
+        out = out.with_header("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox")
+    }
+    if query_of(req, "download") is .Some(name) {
+        let file: str = if name.len() == 0 { "" } else { "; filename*=UTF-8''${pct_encode(name)}" }
+        out = out.with_header("Content-Disposition", "attachment$file")
+    }
+    out
+}

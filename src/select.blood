@@ -1,0 +1,459 @@
+/// Embedded tables: `select=*,comments(body,author(name))`. The link between two tables comes from
+/// their foreign keys. Each embedded table is read with one query for all parent rows, with its
+/// own select rule, and its rows are then put inside their parents.
+namespace supablood
+
+/// A request that cannot be answered, as a PostgREST style error.
+@derive(Eq, Show)
+pub struct RestFail {
+    pub status: u16
+    pub code: str
+    pub message: str
+}
+
+@derive(sql.Row)
+pub struct FkRow {
+    pub id: i64
+    pub seq: i64
+    pub table: str
+    pub from: str
+    pub to: Option<str>
+}
+
+/// One foreign key of one column.
+pub struct Fk {
+    pub table: str
+    pub col: str
+    pub target: str
+    pub target_col: str
+}
+
+/// How an embedded table hangs off its parent. `via` is the join table of a many to many link.
+pub struct Link {
+    pub one: bool
+    pub parent_col: str
+    pub table: str
+    pub col: str
+    pub via: str = ""
+    pub via_parent: str = ""
+    pub via_child: str = ""
+}
+
+/// An embed that has been checked against the database.
+pub struct Embed {
+    pub alias: str
+    pub link: Link
+    pub info: TableInfo
+    pub plan: Plan
+    pub count_only: bool
+}
+
+/// A row on its way out: its JSON, the value that ties it to its parent, and the values that tie
+/// its own embedded rows to it.
+@derive(sql.Row)
+pub struct LinkedRow {
+    pub link: Option<str>
+    pub j: str
+    pub l: str
+}
+
+pub fn bad_request(code: str, message: str) -> RestFail {
+    RestFail { status: 400, code: code.clone(), message: message.clone() }
+}
+
+/// Every table the API shows. Names that start with `_` are Supablood's own.
+pub fn user_tables() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for r in sql.query_as<NameRow>("SELECT name FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 1) <> '_' AND name NOT LIKE 'sqlite%' ORDER BY name", [])? {
+        if is_ident(r.name) {
+            out.push(r.name.clone())
+        }
+    }
+    out
+}
+
+/// The foreign keys of `table` that use one column.
+pub fn foreign_keys(table: str) -> Vec<Fk> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<FkRow> = sql.query_as<FkRow>("PRAGMA foreign_key_list(${qi(table)})", [])?
+    let out: Vec<Fk> = []
+    for r in rows {
+        let parts: u64 = 0
+        for o in rows {
+            if o.id == r.id {
+                parts += 1
+            }
+        }
+        if parts != 1 {
+            continue
+        }
+        let to: str = match r.to {
+            .Some(c) => c.clone(),
+            .None => {
+                let keys: Vec<str> = table_info(r.table)?.keys
+                if keys.len() != 1 {
+                    continue
+                }
+                keys[0].clone()
+            }
+        }
+        out.push(Fk { table: table.clone(), col: r.from.clone(), target: r.table.clone(), target_col: to })
+    }
+    out
+}
+
+priv fn hint_ok(hint: str, fk: Fk) -> bool {
+    hint.len() == 0 || hint == fk.col || hint == "${fk.table}_${fk.col}_fkey"
+}
+
+/// Finds how `target` hangs off `parent`. `target` is a table, or a foreign key column of `parent`.
+pub fn find_link(parent: str, target: str, hint: str) -> Link needs { sql.Db } fails { sql.Error, RestFail } {
+    let found: Vec<Link> = []
+    let own: Vec<Fk> = foreign_keys(parent)?
+    for fk in own {
+        if (fk.target == target && hint_ok(hint, fk)) || (fk.col == target && hint.len() == 0) {
+            found.push(Link { one: true, parent_col: fk.col.clone(), table: fk.target.clone(), col: fk.target_col.clone() })
+        }
+    }
+    let hidden: bool = !is_ident(target) || target.starts_with("_")
+    if !hidden && target != parent {
+        for fk in foreign_keys(target)? {
+            if fk.target == parent && hint_ok(hint, fk) {
+                // A foreign key on a whole primary key means at most one row
+                let keys: Vec<str> = table_info(target)?.keys
+                let one: bool = keys.len() == 1 && keys[0] == fk.col
+                found.push(Link { one, parent_col: fk.target_col.clone(), table: target.clone(), col: fk.col.clone() })
+            }
+        }
+    }
+    if !hidden && found.len() == 0 {
+        for t in user_tables()? {
+            if t == parent || t == target || (hint.len() > 0 && hint != t) {
+                continue
+            }
+            let fks: Vec<Fk> = foreign_keys(t)?
+            for a in fks {
+                for b in fks {
+                    if a.target == parent && b.target == target && a.col != b.col {
+                        found.push(Link { one: false, parent_col: a.target_col.clone(), table: target.clone(), col: b.target_col.clone(), via: t.clone(), via_parent: a.col.clone(), via_child: b.col.clone() })
+                    }
+                }
+            }
+        }
+    }
+    if found.len() == 0 || found[0].table.starts_with("_") {
+        fail bad_request("PGRST200", "Could not find a relationship between '$parent' and '$target'")
+    }
+    if found.len() > 1 {
+        fail RestFail { status: 300, code: "PGRST201", message: "More than one relationship was found for '$parent' and '$target'. Name the foreign key column, like $target!column(*)" }
+    }
+    found[0].clone()
+}
+
+/// The SQL for a column as the client writes it: `name`, `data->a->>b` or `id::text`.
+/// `.None` when the column does not exist or the form is not one we know.
+pub fn source_expr(source: str, info: TableInfo, output: bool) -> Option<str> {
+    let base: str = source.clone()
+    let cast: str = ""
+    if source.contains("::") {
+        let at: u64 = source.find("::") ?? 0
+        base = source[0..at].clone()
+        let t: str = source[at + 2..].clone()
+        if t == "text" {
+            cast = "TEXT"
+        } else if t == "int" || t == "integer" || t == "int4" || t == "int8" || t == "bigint" {
+            cast = "INTEGER"
+        } else if t == "float8" || t == "float4" || t == "numeric" {
+            cast = "REAL"
+        } else {
+            return .None
+        }
+    }
+    let arrow: u64 = base.find("->") ?? base.len()
+    let col: str = base[0..arrow].clone()
+    if !has_str(info.cols, col) {
+        return .None
+    }
+    let expr: str = qi(col)
+    if arrow < base.len() {
+        let as_text: bool = false
+        let path: str = "$"
+        let steps: str = base[arrow + 2..].clone()
+        for part in steps.split("->") {
+            if as_text || part.len() == 0 {
+                return .None
+            }
+            let key: str = part.clone()
+            if key.starts_with(">") {
+                as_text = true
+                key = key[1..].clone()
+            }
+            let number: Option<u64> = try std.num.parse_u64(key)
+            let digits: bool = number.is_some()
+            if digits {
+                path.push("[$key]")
+            } else if is_ident(key) {
+                path.push(".$key")
+            } else {
+                return .None
+            }
+        }
+        expr = "json_extract(${qi(col)}, '$path')"
+        if as_text {
+            expr = "CAST($expr AS TEXT)"
+        }
+    } else if output && cast.len() == 0 {
+        expr = json_col(expr, info, col)
+    }
+    if cast.len() > 0 {
+        expr = "CAST($expr AS $cast)"
+    }
+    .Some(expr)
+}
+
+priv fn missing(source: str) -> RestFail {
+    bad_request("42703", "column $source does not exist")
+}
+
+priv fn settle_filter(mut f: Filter, info: TableInfo) fails { RestFail } {
+    let .Some(e) = source_expr(f.col, info, false) else {
+        fail missing(f.col)
+    }
+    f.expr = e
+    f.is_text = has_str(info.texts, f.col) || f.col.contains("->>") || f.col.ends_with("::text")
+}
+
+/// Checks every column a plan names and fills in the SQL for it.
+pub fn settle_plan(mut plan: Plan, info: TableInfo) fails { RestFail } {
+    for i in 0..plan.filters.len() {
+        settle_filter(mut plan.filters[i], info)?
+    }
+    for i in 0..plan.groups.len() {
+        if plan.groups[i].filter is .Some(f) {
+            let g: Filter = f.clone()
+            settle_filter(mut g, info)?
+            plan.groups[i].filter = .Some(g)
+        }
+    }
+    for i in 0..plan.order.len() {
+        let .Some(e) = source_expr(plan.order[i].col, info, false) else {
+            fail missing(plan.order[i].col)
+        }
+        plan.order[i].expr = e
+    }
+}
+
+/// The columns to send. No `select`, or `*`, means all of them.
+pub fn out_cols(plan: Plan, info: TableInfo) -> Vec<OutCol> fails { RestFail } {
+    let out: Vec<OutCol> = []
+    if plan.select.len() == 0 && plan.embeds.len() == 0 {
+        for c in info.cols {
+            out.push(OutCol { name: c.clone(), expr: json_col(qi(c), info, c) })
+        }
+        return out
+    }
+    for item in plan.select {
+        if item.source == "*" {
+            for c in info.cols {
+                out.push(OutCol { name: c.clone(), expr: json_col(qi(c), info, c) })
+            }
+            continue
+        }
+        let .Some(e) = source_expr(item.source, info, true) else {
+            fail missing(item.source)
+        }
+        out.push(OutCol { name: item.alias.clone(), expr: e })
+    }
+    out
+}
+
+/// Looks up each embed of `plan` and everything inside it. Embeds marked `!inner`
+/// become a condition on the parent, so paging and counts are right.
+pub fn settle_embeds(mut plan: Plan, table: str, caller: Caller, rules: [Rule]) -> Vec<Embed> needs { sql.Db } fails { sql.Error, RestFail } {
+    let out: Vec<Embed> = []
+    for e in plan.embeds.clone() {
+        let link: Link = find_link(table, e.target, e.hint)?
+        let info: TableInfo = table_info(link.table)?
+        let pairs: Vec<(str, str)> = [("select", e.inside.clone())]
+        for p in plan.nested {
+            for name in [e.alias.clone(), e.target.clone()] {
+                if p.0.starts_with("$name.") {
+                    pairs.push((p.0[name.len() + 1..].clone(), p.1.clone()))
+                    break
+                }
+            }
+        }
+        let inner: Plan = parse_plan(pairs) catch {
+            b => fail bad_request("PGRST100", b.message),
+        }
+        let count_only: bool = e.inside.trim() == "count" && !has_str(info.cols, "count")
+        if count_only {
+            inner.select = []
+        }
+        settle_plan(mut inner, info)?
+        // Anything deeper is settled first, so its `!inner` conditions are part of this one
+        let _ = settle_embeds(mut inner, link.table, caller, rules)?
+        if e.inner {
+            push_inner(mut plan.groups, link, inner, caller, rules)
+        }
+        out.push(Embed { alias: e.alias.clone(), link, info, plan: inner, count_only })
+    }
+    out
+}
+
+priv fn open_guard(rules: [Rule], table: str, caller: Caller) -> str {
+    let g: str = guard_for(rules, table, "select", caller)
+    if g.len() == 0 { "1" } else { g }
+}
+
+/// `AND "id" IN (SELECT "todo_id" FROM "comments" WHERE ...)`.
+priv fn push_inner(mut groups: Vec<Part>, link: Link, inner: Plan, caller: Caller, rules: [Rule]) {
+    let open: str = "${qi(link.parent_col)} IN (SELECT "
+    if link.via.len() > 0 {
+        open.push("${qi(link.via_parent)} FROM ${qi(link.via)} WHERE (${open_guard(rules, link.via, caller)}) AND ${qi(link.via_child)} IN (SELECT ")
+    }
+    open.push("${qi(link.col)} FROM ${qi(link.table)} WHERE (${open_guard(rules, link.table, caller)})")
+    if groups.len() > 0 {
+        groups.push(Part { text: " AND " })
+    }
+    groups.push(Part { text: open })
+    for f in inner.filters {
+        groups.push(Part { text: " AND " })
+        groups.push(Part { text: "", filter: .Some(f.clone()) })
+    }
+    if inner.groups.len() > 0 {
+        groups.push(Part { text: " AND " })
+        for g in inner.groups {
+            groups.push(g.clone())
+        }
+    }
+    groups.push(Part { text: if link.via.len() > 0 { "))" } else { ")" } })
+}
+
+/// The values that tie embedded rows to this row, as a JSON list of text.
+pub fn links_expr(embeds: [Embed]) -> str {
+    let s: str = "json_array("
+    for i in 0..embeds.len() {
+        if i > 0 {
+            s.push(", ")
+        }
+        s.push("CAST(${qi(embeds[i].link.parent_col)} AS TEXT)")
+    }
+    s.push(")")
+    s
+}
+
+/// Adds `"name": value` to a JSON object.
+pub fn with_member(obj: str, name: str, value: str) -> str {
+    let head: str = obj[0..obj.len() - 1].clone()
+    let comma: str = if head.len() > 1 { "," } else { "" }
+    "$head$comma${std.json.encode(name)}:$value}"
+}
+
+/// Puts the embedded rows of `plan` into `rows`, and returns each row as JSON.
+pub fn fill_embeds(rows: [LinkedRow], embeds: [Embed], caller: Caller, rules: [Rule]) -> Vec<str> needs { sql.Db } fails { sql.Error, RestFail } {
+    let out: Vec<str> = []
+    let links: Vec<Vec<Option<str>>> = []
+    for r in rows {
+        out.push(r.j.clone())
+        if embeds.len() > 0 {
+            let none: Vec<Option<str>> = []
+            links.push(std.json.decode<Vec<Option<str>>>(r.l) ?? none)
+        }
+    }
+    for n in 0..embeds.len() {
+        let wanted: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        for l in links {
+            if l[n] is .Some(v) {
+                if seen.insert(v.clone()) {
+                    wanted.push(v.clone())
+                }
+            }
+        }
+        let groups: Map<str, Vec<str>> = read_children(embeds[n], wanted, caller, rules)?
+        for i in 0..out.len() {
+            let mine: Vec<str> = []
+            if links[i][n] is .Some(v) {
+                if groups.get_cloned(v) is .Some(g) {
+                    mine = g
+                }
+            }
+            let value: str = if embeds[n].count_only {
+                "[{\"count\":${mine.len()}}]"
+            } else if embeds[n].link.one {
+                if mine.len() == 0 { "null" } else { mine[0].clone() }
+            } else {
+                json_array(page_of(mine, embeds[n].plan))
+            }
+            out[i] = with_member(out[i], embeds[n].alias, value)
+        }
+    }
+    out
+}
+
+/// `limit` and `offset` of an embedded table count inside each parent.
+priv fn page_of(rows: [str], plan: Plan) -> Vec<str> {
+    let from: u64 = plan.offset ?? 0
+    let max: u64 = plan.limit ?? rows.len()
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        if i >= from && out.len() < max {
+            out.push(rows[i].clone())
+        }
+    }
+    out
+}
+
+/// `"col" IN (...)` for the values the parents hold.
+priv fn push_wanted(mut s: str, mut params: Vec<sql.Val>, col: str, wanted: [str]) {
+    if wanted.len() > 0 && wanted.len() <= LIST_MAX {
+        let vals: Vec<sql.Val> = []
+        for w in wanted {
+            vals.push(sql.text(w))
+        }
+        push_in(mut s, mut params, col, vals)
+        return
+    }
+    s.push("${qi(col)} IN (SELECT value FROM json_each(?))")
+    params.push(sql.text(std.json.encode(wanted.to_vec())))
+}
+
+/// Reads the rows of one embedded table for all parents, grouped by the parent's value.
+priv fn read_children(e: Embed, wanted: [str], caller: Caller, rules: [Rule]) -> Map<str, Vec<str>> needs { sql.Db } fails { sql.Error, RestFail } {
+    let plan: Plan = e.plan.clone()
+    let deeper: Vec<Embed> = settle_embeds(mut plan, e.link.table, caller, rules)?
+    let cols: Vec<OutCol> = if e.count_only { [] } else { out_cols(plan, e.info)? }
+    let s: str = "SELECT "
+    let params: Vec<sql.Val> = []
+    // e.plan already holds the `!inner` conditions, so use its groups and not plan's
+    if e.link.via.len() == 0 {
+        s.push("CAST(${qi(e.link.col)} AS TEXT) AS link, ")
+    } else {
+        s.push("CAST(_l AS TEXT) AS link, ")
+    }
+    push_json_object(mut s, cols)
+    s.push(" AS j, ${links_expr(deeper)} AS l FROM ")
+    if e.link.via.len() == 0 {
+        s.push(qi(e.link.table))
+        push_where(mut s, mut params, e.plan, open_guard(rules, e.link.table, caller))
+        s.push(" AND ")
+        push_wanted(mut s, mut params, e.link.col, wanted)
+    } else {
+        s.push("(SELECT * FROM ${qi(e.link.table)}")
+        push_where(mut s, mut params, e.plan, open_guard(rules, e.link.table, caller))
+        s.push(") AS ${qi(e.link.table)} JOIN (SELECT ${qi(e.link.via_parent)} AS _l, ${qi(e.link.via_child)} AS _r FROM ${qi(e.link.via)} WHERE (${open_guard(rules, e.link.via, caller)}) AND ")
+        push_wanted(mut s, mut params, e.link.via_parent, wanted)
+        s.push(") AS _via ON _r = ${qi(e.link.col)}")
+    }
+    push_order(mut s, plan.order)
+    let rows: Vec<LinkedRow> = sql.query_as<LinkedRow>(s, params)?
+    let filled: Vec<str> = fill_embeds(rows, deeper, caller, rules)?
+    let out: Map<str, Vec<str>> = Map.new()
+    for i in 0..rows.len() {
+        let key: str = rows[i].link.clone() ?? ""
+        let list: Vec<str> = out.remove(key) ?? []
+        list.push(filled[i].clone())
+        out.insert(key, list)
+    }
+    out
+}

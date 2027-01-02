@@ -25,6 +25,32 @@ pub struct Filter {
     pub list: Vec<str> = []
     /// Set when the column holds text, so `007` and `true` stay text.
     pub is_text: bool = false
+    /// The SQL for the column, once it has been checked. Empty means the plain column.
+    pub expr: str = ""
+}
+
+/// A piece of a condition such as `or=(a.eq.1,b.eq.2)`: fixed SQL, then maybe a filter.
+@derive(Eq, Show)
+pub struct Part {
+    pub text: str
+    pub filter: Option<Filter> = .None
+}
+
+/// A column in `select`, and the name it is sent under.
+@derive(Eq, Show)
+pub struct Item {
+    pub alias: str
+    pub source: str
+}
+
+/// `alias:target!hint!inner(inside)` in `select`.
+@derive(Eq, Show)
+pub struct EmbedItem {
+    pub alias: str
+    pub target: str
+    pub hint: str
+    pub inner: bool
+    pub inside: str
 }
 
 @derive(Eq, Show)
@@ -32,12 +58,18 @@ pub struct Sort {
     pub col: str
     pub desc: bool = false
     pub nulls: str = ""
+    pub expr: str = ""
 }
 
 @derive(Eq, Show)
 pub struct Plan {
-    pub select: Vec<str> = []
+    pub select: Vec<Item> = []
+    pub embeds: Vec<EmbedItem> = []
     pub filters: Vec<Filter> = []
+    /// The `or=` and `and=` conditions, joined with AND.
+    pub groups: Vec<Part> = []
+    /// Keys for embedded tables, such as `comments.order`.
+    pub nested: Vec<(str, str)> = []
     pub order: Vec<Sort> = []
     pub limit: Option<u64> = .None
     pub offset: Option<u64> = .None
@@ -63,6 +95,83 @@ pub fn is_ident(s: str) -> bool {
         }
     }
     true
+}
+
+/// True for a column as clients write it: `name`, `data->a->>b` or `id::text`.
+pub fn is_source(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let word: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (b >= '0' && b <= '9')
+        if !word && b != '-' && b != '>' && b != ':' {
+            return false
+        }
+    }
+    s.len() > 0 && s.len() <= 200 && !(s.byte(0) >= '0' && s.byte(0) <= '9')
+}
+
+/// Splits on commas that are outside brackets and quotes.
+pub fn split_top(raw: str) -> Vec<str> fails { BadQuery } {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let quoted: bool = false
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == '"' {
+            quoted = !quoted
+        } else if quoted {
+            continue
+        } else if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 {
+                fail BadQuery { message: "brackets do not match" }
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            out.push(raw[start..i].trim())
+            start = i + 1
+        }
+    }
+    if depth != 0 || quoted {
+        fail BadQuery { message: "brackets or quotes do not match" }
+    }
+    out.push(raw[start..].trim())
+    out
+}
+
+/// Adds `(a.eq.1,and(b.gt.2,c.is.null))` to `out`, joined with `word`.
+pub fn parse_group(mut out: Vec<Part>, raw: str, word: str, negate: bool, depth: u64) fails { BadQuery } {
+    if raw.len() < 3 || raw.byte(0) != '(' || raw.byte(raw.len() - 1) != ')' {
+        fail BadQuery { message: "$word needs a list like (a.eq.1,b.eq.2)" }
+    }
+    if depth > 10 {
+        fail BadQuery { message: "conditions are nested too deeply" }
+    }
+    out.push(Part { text: if negate { "NOT (" } else { "(" } })
+    let items: Vec<str> = split_top(raw[1..raw.len() - 1].clone())?
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(Part { text: if word == "or" { " OR " } else { " AND " } })
+        }
+        let item: str = items[i].clone()
+        let not: bool = item.starts_with("not.")
+        let rest: str = if not { item[4..].clone() } else { item.clone() }
+        if rest.starts_with("and(") {
+            parse_group(mut out, rest[3..].clone(), "and", not, depth + 1)?
+        } else if rest.starts_with("or(") {
+            parse_group(mut out, rest[2..].clone(), "or", not, depth + 1)?
+        } else {
+            let dot: u64 = item.find(".") ?? 0
+            if dot == 0 {
+                fail BadQuery { message: "a condition looks like column.eq.value: $item" }
+            }
+            let f: Filter = parse_filter(item[0..dot].clone(), item[dot + 1..].clone())?
+            f.value = unquote(f.value)
+            out.push(Part { text: "", filter: .Some(f) })
+        }
+    }
+    out.push(Part { text: ")" })
 }
 
 pub fn parse_op(s: str) -> Op fails { BadQuery } {
@@ -113,7 +222,7 @@ pub fn parse_in_list(raw: str) -> Vec<str> fails { BadQuery } {
 
 /// `age`, `gt.18` to a filter. `not.` in front negates it.
 pub fn parse_filter(col: str, raw: str) -> Filter fails { BadQuery } {
-    if !is_ident(col) {
+    if !is_source(col) {
         fail BadQuery { message: "bad column name: $col" }
     }
     let negate: bool = raw.starts_with("not.")
@@ -131,21 +240,97 @@ pub fn parse_filter(col: str, raw: str) -> Filter fails { BadQuery } {
     Filter { col: col.clone(), op, negate, value }
 }
 
-/// `*` means every column and returns an empty list.
-pub fn parse_select(raw: str) -> Vec<str> fails { BadQuery } {
-    let out: Vec<str> = []
+priv fn default_alias(source: str) -> str {
+    let s: str = source.clone()
+    if s.contains("::") {
+        s = s[0..s.find("::") ?? s.len()].clone()
+    }
+    let keys: Vec<str> = s.replace("->>", "->").split("->")
+    keys[keys.len() - 1].clone()
+}
+
+/// Splits `name:rest` into its two parts. A cast like `id::text` has no name.
+priv fn split_alias(part: str) -> (str, str) {
+    let at: u64 = part.find(":") ?? part.len()
+    if at == 0 || at + 1 >= part.len() || part.byte(at + 1) == ':' {
+        return ("", part.clone())
+    }
+    (part[0..at].trim(), part[at + 1..].trim())
+}
+
+/// The plain columns of `select`. `*` alone means every column and returns an empty list.
+pub fn parse_select(raw: str) -> Vec<Item> fails { BadQuery } {
+    let out: Vec<Item> = []
     let t: str = raw.trim()
     if t == "*" || t.len() == 0 {
         return out
     }
-    for part in t.split(",") {
-        let c: str = part.trim()
-        if !is_ident(c) {
-            fail BadQuery { message: "select supports plain column names for now: $c" }
+    for part in split_top(t)? {
+        if part.contains("(") {
+            continue
         }
-        out.push(c)
+        if part == "*" {
+            out.push(Item { alias: "", source: "*" })
+            continue
+        }
+        let (name, source) = split_alias(part)
+        let alias: str = if name.len() == 0 { default_alias(source) } else { name }
+        if !is_source(source) || !is_ident(alias) {
+            fail BadQuery { message: "select does not understand: $part" }
+        }
+        out.push(Item { alias, source })
     }
     out
+}
+
+/// The embedded tables of `select`.
+pub fn parse_embeds(raw: str) -> Vec<EmbedItem> fails { BadQuery } {
+    let out: Vec<EmbedItem> = []
+    for part in split_top(raw)? {
+        let open: u64 = part.find("(") ?? part.len()
+        if open == part.len() {
+            continue
+        }
+        if !part.ends_with(")") {
+            fail BadQuery { message: "select does not understand: $part" }
+        }
+        let (name, rest) = split_alias(part[0..open].clone())
+        let words: Vec<str> = rest.split("!")
+        let target: str = words[0].trim()
+        let hint: str = ""
+        let inner: bool = false
+        for i in 1..words.len() {
+            if words[i] == "inner" {
+                inner = true
+            } else if words[i] != "left" {
+                hint = words[i].clone()
+            }
+        }
+        let alias: str = if name.len() == 0 { target.clone() } else { name }
+        if !is_ident(target) || !is_ident(alias) || (hint.len() > 0 && !is_ident(hint)) {
+            fail BadQuery { message: "select does not understand: $part" }
+        }
+        out.push(EmbedItem { alias, target, hint, inner, inside: part[open + 1..part.len() - 1].clone() })
+    }
+    out
+}
+
+/// How deep the brackets of `raw` go.
+pub fn bracket_depth(raw: str) -> u64 {
+    let depth: u64 = 0
+    let most: u64 = 0
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == '(' {
+            depth += 1
+            if depth > most {
+                most = depth
+            }
+        } else if b == ')' && depth > 0 {
+            depth -= 1
+        }
+    }
+    most
 }
 
 /// `name.desc.nullslast,id` to sorts.
@@ -157,7 +342,7 @@ pub fn parse_order(raw: str) -> Vec<Sort> fails { BadQuery } {
             continue
         }
         let col: str = bits[0].clone()
-        if !is_ident(col) {
+        if !is_source(col) {
             fail BadQuery { message: "bad order column: $col" }
         }
         let desc: bool = false
@@ -199,7 +384,19 @@ pub fn parse_plan(pairs: [(str, str)]) -> Plan fails { BadQuery } {
         let k: str = p.0.clone()
         let v: str = p.1.clone()
         if k == "select" {
+            if bracket_depth(v) > 5 {
+                fail BadQuery { message: "select is nested too deeply" }
+            }
             plan.select = parse_select(v)?
+            plan.embeds = parse_embeds(v)?
+        } else if k == "or" || k == "and" || k == "not.or" || k == "not.and" {
+            if plan.groups.len() > 0 {
+                plan.groups.push(Part { text: " AND " })
+            }
+            let word: str = if k.ends_with("or") { "or" } else { "and" }
+            parse_group(mut plan.groups, v, word, k.starts_with("not."), 0)?
+        } else if k.contains(".") {
+            plan.nested.push((k, v))
         } else if k == "order" {
             plan.order = parse_order(v)?
         } else if k == "limit" {

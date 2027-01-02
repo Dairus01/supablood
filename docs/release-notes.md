@@ -1,12 +1,20 @@
-Login limits, so passwords cannot be guessed at full speed.
+The calls most Supabase apps were still missing, and a dashboard.
 
-- 10 wrong passwords for one account from one visitor in 15 minutes, or 50 from everywhere
-- 30 logins and sign ups from one address in 5 minutes
-- Refused attempts get status `429` with a `Retry-After` header, and no longer slow the server down for others
+- **Dashboard** at `http://localhost:54321/dashboard` for tables, users and files
+- **Database:** related tables in one call (`select("*, comments(*)")`), `.or()`, renamed columns, JSON paths
+- **Auth:** `updateUser()`, sign out of this, the other or all sessions, and `auth.admin` user calls
+- **Storage:** signed URLs, `move`, `copy`, `info`, `exists`, `listV2`, and parts of files, so videos can seek
+- **Realtime:** broadcast, presence and private channels
 
-**Behind a reverse proxy, make sure it sets `X-Forwarded-For`** (in nginx: `proxy_set_header X-Forwarded-For $remote_addr;`). Without it the address limit is off, and all visitors share the 10 tries for an account.
+Fixes:
 
-Still on v0.1.0? Update now: anyone with the public anon key can stop that version. See the v0.1.1 notes.
+- A slow realtime client is no longer cut off as soon as its connection fills up, and a flood of messages can no longer fill the server's memory
+- Uploaded HTML, SVG and XML files open in a sandbox, so they cannot run scripts as your site
+- `Content-Range` is right when `range()` starts after the first row
+- Inserts checked by an access rule no longer read the whole table: on 100,000 rows they went from 65 to 890 per second
+- A file removal with a broken body, or text sent for a number key, gets status `400`, not `500`
+
+**Two things change:** columns declared `JSON` now come back as JSON values instead of text, and a new password ends the user's other sessions.
 
 To update, stop the server, replace the program and start it again. Your `supablood.db` keeps working.
 

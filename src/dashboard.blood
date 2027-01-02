@@ -1,0 +1,44 @@
+/// The web dashboard at `/dashboard`. The page itself holds no data: it asks for the service_role
+/// key and then uses the same HTTP APIs as every other client.
+namespace supablood
+
+pub const DASH_FIRST: u32 = 47
+
+pub fn dashboard_routes() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/dashboard"),
+        http.get_route("/dashboard/app.js"),
+        http.get_route("/dashboard/style.css"),
+        http.get_route("/dashboard/tables"),
+    ]
+}
+
+pub fn dashboard_page(route: u32) -> http.Response {
+    let (body, kind) = match route - DASH_FIRST {
+        0 => (DASHBOARD_HTML, "text/html; charset=utf-8"),
+        1 => (DASHBOARD_JS, "text/javascript; charset=utf-8"),
+        _ => (DASHBOARD_CSS, "text/css; charset=utf-8"),
+    }
+    http.Response.bytes(200, std.bytes.of_str(body))
+        .with_content_type(kind)
+        .with_header("Cache-Control", "no-cache")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+}
+
+/// Every table with its columns, for the service_role key only.
+pub fn dashboard_tables(caller: Caller) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !is_service(caller) {
+        return json_response(403, "{\"message\":\"Only the service_role key can open the dashboard\"}")
+    }
+    let out: Vec<str> = []
+    for t in user_tables()? {
+        let cols: Vec<str> = []
+        for c in sql.query_as<ColRow>("PRAGMA table_info(${qi(t)})", [])? {
+            cols.push("{\"name\":${std.json.encode(c.name)},\"type\":${std.json.encode(c.r#type)},\"key\":${c.pk > 0}}")
+        }
+        out.push("{\"name\":${std.json.encode(t)},\"columns\":${json_array(cols)}}")
+    }
+    json_response(200, json_array(out))
+}

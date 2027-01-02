@@ -46,7 +46,7 @@ test "a full plan parses" {
 }
 
 test "star select means all columns" {
-    let cols: Vec<str> = parse_select("*")?
+    let cols: Vec<Item> = parse_select("*")?
     assert cols.len() == 0
 }
 
@@ -60,4 +60,39 @@ test "on_conflict takes several columns but no odd ones" {
     assert p.on_conflict == "a,b"
     let bad: Option<Plan> = try parse_plan([("on_conflict", "a;drop")])
     assert bad.is_none()
+}
+
+test "or groups nest, negate and keep quoted commas" {
+    let p: Plan = parse_plan([("or", "(a.eq.1,not.and(b.gt.2,c.is.null),d.eq.\"x,y\")"), ("id", "eq.3")])?
+    let s: str = ""
+    let params: Vec<sql.Val> = []
+    push_where(mut s, mut params, p, "")
+    assert s == " WHERE \"id\" = ? AND (\"a\" = ? OR NOT (\"b\" > ? AND \"c\" IS NULL) OR \"d\" = ?)"
+    assert params[3] == sql.text("x,y")
+}
+
+test "broken groups are refused" {
+    for v in ["", "a.eq.1", "(", "()", "(a)", "(a.eq.1", "(a.eq.1))", "(a;drop.eq.1)", "(and())", "(a.eq.\")"] {
+        let r: Option<Plan> = try parse_plan([("or", v.clone())])
+        assert r.is_none()
+    }
+    let deep: str = ""
+    for _i in 0..50 {
+        deep.push("(and")
+    }
+    let r: Option<Plan> = try parse_plan([("or", deep)])
+    assert r.is_none()
+}
+
+test "select reads names, paths, casts and embeds" {
+    let p: Plan = parse_plan([("select", "id,label:title,data->a->>b,n:id::text,author:authors!author_id!inner(name,x:y(z)),tags(*)")])?
+    assert p.select.len() == 4
+    assert p.select[1].alias == "label"
+    assert p.select[2].alias == "b"
+    assert p.select[3].source == "id::text"
+    assert p.embeds.len() == 2
+    assert p.embeds[0].alias == "author"
+    assert p.embeds[0].hint == "author_id"
+    assert p.embeds[0].inner
+    assert p.embeds[0].inside == "name,x:y(z)"
 }

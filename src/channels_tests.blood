@@ -1,0 +1,111 @@
+/// Tests for broadcast, presence, signed URLs and ranges.
+namespace supablood
+
+test "binary broadcasts are read only when whole and valid" {
+    let good: Vec<u8> = [3u8, 1u8, 1u8, 2u8, 1u8, 0u8, 1u8, '1', '2', 't', 'o', 'e', '{', ' ', '}']
+    let .Some(p) = read_push(good) else {
+        assert false
+        return
+    }
+    assert p.join_ref == "1"
+    assert p.msg_ref == "2"
+    assert p.topic == "to"
+    assert p.event == "e"
+    assert std.bytes.to_str(p.payload)? == "{}"
+    for n in 0..good.len() {
+        // Every shorter piece is refused, down to an empty one
+        assert read_push(good[0..n]).is_none()
+    }
+    let long: Vec<u8> = good.clone()
+    long[3] = 255u8
+    assert read_push(long).is_none()
+    let not_json: Vec<u8> = good.clone()
+    not_json[12] = ']'
+    assert read_push(not_json).is_none()
+    let bad_text: Vec<u8> = good.clone()
+    bad_text[9] = 255u8
+    assert read_push(bad_text).is_none()
+}
+
+test "presence joins, changes and leaves" {
+    let ch: Chan = Chan { topic: "t", private: false, own: false, ack: false, presence: true, key: "k\"", reads: true, sends: true, sees: true, tracks: true }
+    let turn: Turn = Turn {}
+    let track: std.json.Value = std.json.decode<std.json.Value>("{\"event\":\"track\",\"payload\":{\"a\":1}}")?
+    assert on_presence(mut ch, track, "r1", mut turn)
+    assert turn.diffs[0].joins == "{\"k\\\"\":{\"metas\":[{\"a\":1,\"phx_ref\":\"r1\"}]}}"
+    assert turn.diffs[0].leaves == "{}"
+    assert on_presence(mut ch, track, "r2", mut turn)
+    assert turn.diffs[1].leaves == turn.diffs[0].joins
+    let stop: std.json.Value = std.json.decode<std.json.Value>("{\"event\":\"untrack\"}")?
+    assert on_presence(mut ch, stop, "r3", mut turn)
+    assert turn.diffs[2].joins == "{}"
+    assert on_presence(mut ch, stop, "r4", mut turn)
+    assert turn.diffs.len() == 3
+    ch.tracks = false
+    assert !on_presence(mut ch, track, "r5", mut turn)
+    assert !on_presence(mut ch, .Null, "r6", mut turn)
+}
+
+test "metadata merges key by key and null removes" {
+    let old: std.json.Value = std.json.decode<std.json.Value>("{\"a\":1,\"b\":{\"x\":1},\"c\":true}")?
+    let new: std.json.Value = std.json.decode<std.json.Value>("{\"b\":{\"y\":2},\"c\":null,\"d\":\"e\"}")?
+    assert merge_meta(old, new) == "{\"a\":1,\"b\":{\"y\":2},\"d\":\"e\"}"
+    assert merge_meta(.Null, new) == "{\"b\":{\"y\":2},\"d\":\"e\"}"
+}
+
+test "ranges" {
+    assert parse_range("", 10).is_none()
+    assert parse_range("bytes=0-1,3-4", 10).is_none()
+    assert parse_range("bytes=a-b", 10).is_none()
+    assert parse_range("bytes=5-2", 10).is_none()
+    assert parse_range("bytes=2-4", 10) == .Some(.Some((2, 4)))
+    assert parse_range("bytes=2-", 10) == .Some(.Some((2, 9)))
+    assert parse_range("bytes=2-99", 10) == .Some(.Some((2, 9)))
+    assert parse_range("bytes=-3", 10) == .Some(.Some((7, 9)))
+    assert parse_range("bytes=-99", 10) == .Some(.Some((0, 9)))
+    assert parse_range("bytes=10-", 10) == .Some(.None)
+    assert parse_range("bytes=0-", 0) == .Some(.None)
+    assert parse_range("bytes=-0", 10) == .Some(.None)
+}
+
+test "a signed URL is good for one file, one use and a limited time" {
+    provide { std.sys.Host } { provide { crypto.Unaudited } {
+        let s: str = "a secret that is long enough to sign with"
+        let t: str = sign_url(s, SignClaims { url: "b/f", kind: "read", exp: 1100, iat: 1000 })?
+        assert read_signed(s, t, "read", "b/f", 1050).is_some()
+        assert read_signed(s, t, "read", "b/g", 1050).is_none()
+        assert read_signed(s, t, "upload", "b/f", 1050).is_none()
+        assert read_signed(s, t, "read", "b/f", 1200).is_none()
+        assert read_signed("another secret that is long enough to use", t, "read", "b/f", 1050).is_none()
+        let login: Option<TokenClaims> = try verify_token(s, t, 1050)
+        assert login.is_none()
+    } }
+}
+
+test "embeds find links both ways, through a join table, and never touch private tables" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE _secret(id INTEGER PRIMARY KEY); CREATE TABLE a(id INTEGER PRIMARY KEY, s INTEGER REFERENCES _secret(id)); CREATE TABLE b(id INTEGER PRIMARY KEY, a_id INTEGER REFERENCES a(id), a2 INTEGER REFERENCES a(id)); CREATE TABLE c(id INTEGER PRIMARY KEY); CREATE TABLE bc(b INTEGER REFERENCES b(id), c INTEGER REFERENCES c(id)); CREATE TABLE prof(a_id INTEGER PRIMARY KEY REFERENCES a(id))")?
+        assert find_link("b", "a", "a_id")?.one
+        assert !find_link("a", "b", "a2")?.one
+        assert find_link("b", "c", "")?.via == "bc"
+        assert find_link("a", "prof", "")?.one
+        let two: Option<Link> = try find_link("a", "b", "")
+        assert two.is_none()
+        for t in ["_secret", "s", "nope", "c", "a"] {
+            let none: Option<Link> = try find_link("a", t.clone(), "")
+            assert none.is_none()
+        }
+    } }
+}
+
+test "private channels need a rule" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        let rules: Vec<Rule> = parse_policies("[realtime_messages]\nselect = \"topic = auth.uid()\"\ninsert = \"broken(\"\n")?
+        let me: Caller = Caller { role: "authenticated", uid: "u1" }
+        assert channel_ok(rules, me, "select", "realtime:u1", "broadcast")
+        assert !channel_ok(rules, me, "select", "realtime:u2", "broadcast")
+        assert !channel_ok(rules, me, "insert", "realtime:u1", "broadcast")
+        assert !channel_ok([], me, "select", "realtime:u1", "broadcast")
+        assert channel_ok([], Caller { role: "service_role", uid: "" }, "insert", "realtime:x", "presence")
+    } }
+}

@@ -1,0 +1,406 @@
+/// Broadcast and presence: messages between clients, and who is online. Nothing here is stored.
+///
+/// A public channel is open to every api key. A private channel follows the `[realtime_messages]`
+/// rules in policies.toml: `select` to receive and `insert` to send, with the columns `topic` and
+/// `extension`, which is `broadcast` or `presence`.
+namespace supablood
+
+/// Route ids for sending a broadcast over plain HTTP, after [[WS_ROUTE]].
+pub const CAST_ROUTE: u32 = 101
+pub const CAST_ONE_ROUTE: u32 = 102
+
+/// The largest message a client may send, in bytes.
+pub const WS_MAX: u64 = 1048576
+/// The most a client's own presence may hold.
+pub const PRESENCE_MAX: u64 = 16384
+pub const CHANNELS_MAX: u64 = 100
+/// A client that leaves this much unread is disconnected.
+pub const UNSENT_MAX: u64 = 8388608
+
+/// One joined channel of one socket.
+pub struct Chan {
+    pub topic: str
+    pub private: bool
+    /// Wants its own broadcasts back.
+    pub own: bool
+    pub ack: bool
+    pub presence: bool
+    pub key: str
+    pub reads: bool
+    pub sends: bool
+    pub sees: bool
+    pub tracks: bool
+    /// What this client shares as its presence, as JSON, or empty.
+    pub meta: str = ""
+}
+
+/// A broadcast on its way to a channel. `from` is the socket it came from, or 0 for HTTP.
+pub struct Cast {
+    pub from: i64
+    pub topic: str
+    pub private: bool
+    pub event: str
+    pub payload: Vec<u8>
+    pub binary: bool
+}
+
+/// A broadcast that came in over HTTP.
+pub struct Post {
+    pub caller: Caller
+    pub cast: Cast
+}
+
+/// Someone came or went in a channel. Both sides are JSON objects.
+pub struct Diff {
+    pub topic: str
+    pub private: bool
+    pub joins: str
+    pub leaves: str
+}
+
+/// What one client's messages mean for the others.
+pub struct Turn {
+    pub casts: Vec<Cast> = []
+    pub diffs: Vec<Diff> = []
+    /// Topics this client joined and now needs the presence list of.
+    pub states: Vec<str> = []
+}
+
+/// The value at a path such as `config.broadcast.self`.
+pub fn value_at(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    let cur: std.json.Value = v.clone()
+    for key in path.split(".") {
+        let .Some(next) = member(cur, key) else {
+            return .None
+        }
+        cur = next
+    }
+    .Some(cur)
+}
+
+pub fn bool_at(v: std.json.Value, path: str) -> bool {
+    if value_at(v, path) is .Some(x) {
+        if x is .Bool { value } {
+            return value
+        }
+    }
+    false
+}
+
+pub fn text_at(v: std.json.Value, path: str) -> str {
+    if value_at(v, path) is .Some(x) {
+        if x is .Str { value } {
+            return value.clone()
+        }
+    }
+    ""
+}
+
+/// Whether `caller` may receive (`select`) or send (`insert`) on a private channel. A rule that
+/// fails to run allows nothing.
+pub fn channel_ok(rules: [Rule], caller: Caller, op: str, topic: str, extension: str) -> bool needs { sql.Db } {
+    let guard: str = guard_for(rules, "realtime_messages", op, caller)
+    if guard.len() == 0 {
+        return true
+    }
+    if guard == "0" {
+        return false
+    }
+    let name: str = if topic.starts_with("realtime:") { topic[9..].clone() } else { topic.clone() }
+    let n: i64 = sql.scalar<i64>("SELECT count(*) FROM (SELECT ? AS topic, ? AS extension) AS realtime_messages WHERE ($guard)", [sql.text(name), sql.text(extension)]) ?? 0
+    n > 0
+}
+
+/// Works out again what the caller may do on a channel.
+pub fn settle_chan(mut ch: Chan, rules: [Rule], caller: Caller) needs { sql.Db } {
+    if !ch.private {
+        return
+    }
+    ch.reads = channel_ok(rules, caller, "select", ch.topic, "broadcast")
+    ch.sends = channel_ok(rules, caller, "insert", ch.topic, "broadcast")
+    ch.sees = channel_ok(rules, caller, "select", ch.topic, "presence")
+    ch.tracks = channel_ok(rules, caller, "insert", ch.topic, "presence")
+}
+
+/// The channel a join message asks for, or `.None` when it is private and closed to the caller.
+pub fn open_chan(topic: str, payload: std.json.Value, rules: [Rule], caller: Caller, spare_key: str) -> Option<Chan> needs { sql.Db } {
+    let key: str = text_at(payload, "config.presence.key")
+    let private: bool = bool_at(payload, "config.private")
+    let ch: Chan = Chan {
+        topic: topic.clone(),
+        private,
+        own: bool_at(payload, "config.broadcast.self"),
+        ack: bool_at(payload, "config.broadcast.ack"),
+        presence: bool_at(payload, "config.presence.enabled"),
+        key: if key.len() == 0 || key.len() > 255 { spare_key.clone() } else { key },
+        reads: true,
+        sends: true,
+        sees: true,
+        tracks: true,
+    }
+    settle_chan(mut ch, rules, caller)
+    if !ch.reads && !ch.sees {
+        return .None
+    }
+    .Some(ch)
+}
+
+/// `{"key":{"metas":[...]}}`, or `{}` when there is no presence.
+pub fn presence_json(key: str, meta: str) -> str {
+    if meta.len() == 0 {
+        return "{}"
+    }
+    "{${std.json.encode(key)}:{\"metas\":[$meta]}}"
+}
+
+/// Notes that `ch` is gone, for the others in the channel.
+pub fn note_leave(mut turn: Turn, ch: Chan) {
+    if ch.meta.len() > 0 {
+        turn.diffs.push(Diff { topic: ch.topic.clone(), private: ch.private, joins: "{}", leaves: presence_json(ch.key, ch.meta) })
+    }
+}
+
+/// Handles `track` and `untrack`. Returns whether it was allowed.
+pub fn on_presence(mut ch: Chan, payload: std.json.Value, phx_ref: str, mut turn: Turn) -> bool {
+    let event: str = text_at(payload, "event")
+    let meta: str = ""
+    if event == "track" {
+        let obj: str = "{}"
+        if member(payload, "payload") is .Some(p) {
+            if p is .Object { .. } {
+                obj = std.json.encode(p)
+            }
+        }
+        if !ch.tracks || obj.len() > PRESENCE_MAX {
+            return false
+        }
+        meta = with_member(obj, "phx_ref", std.json.encode(phx_ref))
+    } else if event != "untrack" {
+        return false
+    }
+    if meta.len() > 0 || ch.meta.len() > 0 {
+        turn.diffs.push(Diff { topic: ch.topic.clone(), private: ch.private, joins: presence_json(ch.key, meta), leaves: presence_json(ch.key, ch.meta) })
+    }
+    ch.meta = meta
+    true
+}
+
+/// A broadcast sent as text: `{"type":"broadcast","event":...,"payload":...}`.
+pub fn cast_of(from: i64, topic: str, private: bool, body: std.json.Value) -> Option<Cast> {
+    let event: str = text_at(body, "event")
+    if event.len() == 0 || topic.len() == 0 {
+        return .None
+    }
+    let payload: str = match member(body, "payload") {
+        .Some(p) => std.json.encode(p),
+        .None => "{}",
+    }
+    .Some(Cast { from, topic: topic.clone(), private, event, payload: std.bytes.of_str(payload), binary: false })
+}
+
+/// A broadcast as supabase-js 2 sends it, in a binary frame.
+pub struct Push {
+    pub join_ref: str
+    pub msg_ref: str
+    pub topic: str
+    pub event: str
+    pub payload: Vec<u8>
+    pub binary: bool
+}
+
+/// Reads `[3, lengths of 5 texts, encoding] + join ref + ref + topic + event + metadata + payload`.
+pub fn read_push(raw: [u8]) -> Option<Push> {
+    if raw.len() < 7 || raw[0] != 3u8 {
+        return .None
+    }
+    let at: u64 = 7
+    let parts: Vec<str> = []
+    for i in 1..6 {
+        let end: u64 = at + raw[i].to_u64()
+        if end > raw.len() {
+            return .None
+        }
+        let part: Option<str> = try std.bytes.to_str(raw[at..end])
+        let .Some(s) = part else {
+            return .None
+        }
+        parts.push(s)
+        at = end
+    }
+    let binary: bool = raw[6] == 0u8
+    let payload: Vec<u8> = raw[at..raw.len()].to_vec()
+    if !binary {
+        // It goes into other clients' JSON, so it is read and written again
+        let v: Option<std.json.Value> = try std.json.decode_bytes<std.json.Value>(payload)
+        let .Some(good) = v else {
+            return .None
+        }
+        payload = std.bytes.of_str(std.json.encode(good))
+    }
+    if parts[2].len() == 0 || parts[3].len() == 0 {
+        return .None
+    }
+    .Some(Push { join_ref: parts[0].clone(), msg_ref: parts[1].clone(), topic: parts[2].clone(), event: parts[3].clone(), payload, binary })
+}
+
+/// A broadcast of raw bytes, as supabase-js 2 reads it.
+pub fn cast_frame(c: Cast) -> Vec<u8> {
+    let topic: Vec<u8> = std.bytes.of_str(c.topic)
+    let event: Vec<u8> = std.bytes.of_str(c.event)
+    let out: Vec<u8> = [4u8, topic.len().to_u8(), event.len().to_u8(), 0u8, 0u8]
+    out.append_copy(topic)
+    out.append_copy(event)
+    out.append_copy(c.payload)
+    out
+}
+
+/// Sends a broadcast to everyone in its channel.
+pub fn deliver(mut conns: Vec<WsConn>, c: Cast) needs { std.sys.Net } {
+    if c.binary && (c.topic.len() > 255 || c.event.len() > 255) {
+        return
+    }
+    let body: str = if c.binary { "" } else { std.bytes.to_str(c.payload) ?? "null" }
+    let data: str = "{\"type\":\"broadcast\",\"event\":${std.json.encode(c.event)},\"payload\":$body}"
+    for i in 0..conns.len() {
+        let wants: bool = false
+        for ch in conns[i].chans {
+            if ch.topic == c.topic && ch.private == c.private && ch.reads && (conns[i].id != c.from || ch.own) {
+                wants = true
+            }
+        }
+        if !wants {
+            continue
+        }
+        if !c.binary {
+            let text: str = phx_text(conns[i].v2, "", "", c.topic, "broadcast", data)
+            ws_send(mut conns[i], text)
+        } else if conns[i].v2 {
+            ws_frame(mut conns[i], 2u8, cast_frame(c))
+        }
+    }
+}
+
+/// Everyone present in a channel, for a client that just joined it.
+pub fn presence_state(conns: [WsConn], topic: str, private: bool) -> str {
+    let keys: Vec<str> = []
+    let metas: Vec<str> = []
+    for c in conns {
+        if c.dead {
+            continue
+        }
+        for ch in c.chans {
+            if ch.topic != topic || ch.private != private || ch.meta.len() == 0 {
+                continue
+            }
+            let at: u64 = keys.len()
+            for k in 0..keys.len() {
+                if keys[k] == ch.key {
+                    at = k
+                }
+            }
+            if at == keys.len() {
+                keys.push(ch.key.clone())
+                metas.push(ch.meta.clone())
+            } else {
+                metas[at] = "${metas[at]},${ch.meta}"
+            }
+        }
+    }
+    let out: str = "{"
+    for k in 0..keys.len() {
+        if k > 0 {
+            out.push(",")
+        }
+        out.push("${std.json.encode(keys[k])}:{\"metas\":[${metas[k]}]}")
+    }
+    out.push("}")
+    out
+}
+
+/// Sends the others what one client's turn brought. `at` is that client's place in `conns`.
+pub fn settle_turn(mut conns: Vec<WsConn>, at: u64, turn: Turn) needs { std.sys.Net } {
+    for topic in turn.states {
+        for ch in conns[at].chans.clone() {
+            if ch.topic == topic && ch.sees {
+                let text: str = phx_text(conns[at].v2, "", "", topic, "presence_state", presence_state(conns, topic, ch.private))
+                ws_send(mut conns[at], text)
+            }
+        }
+    }
+    for d in turn.diffs {
+        let data: str = "{\"joins\":${d.joins},\"leaves\":${d.leaves}}"
+        for i in 0..conns.len() {
+            let wants: bool = false
+            for ch in conns[i].chans {
+                if ch.topic == d.topic && ch.private == d.private && ch.presence && ch.sees {
+                    wants = true
+                }
+            }
+            if wants {
+                let text: str = phx_text(conns[i].v2, "", "", d.topic, "presence_diff", data)
+                ws_send(mut conns[i], text)
+            }
+        }
+    }
+    for c in turn.casts {
+        deliver(mut conns, c)
+    }
+}
+
+priv fn cast_error(status: u16, message: str) -> http.Response {
+    json_response(status, "{\"error\":${std.json.encode(message)},\"message\":${std.json.encode(message)}}")
+}
+
+/// `POST /realtime/v1/api/broadcast`, and the form with one message per request. The messages go
+/// to `out`, for the serve loop to check and send.
+pub fn read_posts(keys: Keys, req: http.Request, mut out: Vec<Post>) -> http.Response needs { crypto.Crypto, std.sys.Clock } {
+    if req.method() is .Options {
+        return http.Response.no_content()
+    }
+    let .Some(caller) = caller_of(keys, req) else {
+        return cast_error(401, "Invalid API key")
+    }
+    let raw: [u8] = req.body_bytes()
+    if raw.len() > WS_MAX {
+        return cast_error(413, "The message is too large")
+    }
+    if req.route_id() == CAST_ONE_ROUTE {
+        let topic: str = pct_decode(req.param(0) ?? "")
+        let event: str = pct_decode(req.param(1) ?? "")
+        let pairs: Vec<(str, str)> = http.Form.parse(std.bytes.to_str(req.query()) ?? "")
+        for p in pairs {
+            if p.0.starts_with("persist") {
+                return cast_error(400, "Supablood does not store broadcasts")
+            }
+        }
+        if topic.len() == 0 || event.len() == 0 {
+            return cast_error(400, "A topic and an event are needed")
+        }
+        let binary: bool = (req.header("content-type") ?? "").starts_with("application/octet-stream")
+        let payload: Vec<u8> = raw.to_vec()
+        if !binary {
+            let v: std.json.Value = std.json.decode_bytes<std.json.Value>(raw) catch {
+                _ => return cast_error(400, "The body is not valid JSON"),
+            }
+            payload = std.bytes.of_str(std.json.encode(v))
+        }
+        let private: bool = (http.Form.get_cloned(pairs, "private") ?? "") == "true"
+        out.push(Post { caller, cast: Cast { from: 0, topic: "realtime:$topic", private, event, payload, binary } })
+        return http.Response.bytes(202, [])
+    }
+    let body: std.json.Value = std.json.decode_bytes<std.json.Value>(raw) catch {
+        _ => return cast_error(400, "The body is not valid JSON"),
+    }
+    let .Some(list) = member(body, "messages") else {
+        return cast_error(422, "messages is needed")
+    }
+    if list is .List { items } {
+        for i in 0..items.len() {
+            let m: std.json.Value = items[i].clone()
+            if cast_of(0, "realtime:${text_at(m, "topic")}", bool_at(m, "private"), m) is .Some(cast) {
+                out.push(Post { caller: caller.clone(), cast })
+            }
+        }
+    }
+    http.Response.bytes(202, [])
+}

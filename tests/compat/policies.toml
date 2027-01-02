@@ -1,0 +1,22 @@
+
+# Rules for tests/compat/schema.sql. They are added after examples/policies.toml.
+[authors]
+select = "true"
+
+[posts]
+select = "true"
+insert = "auth.role() = 'authenticated'"
+
+[comments]
+select = "hidden = 0"
+
+[tags]
+select = "true"
+
+[post_tags]
+select = "true"
+
+# Private realtime channels: logged in users may join, and send in the ones named team-...
+[realtime_messages]
+select = "auth.uid() IS NOT NULL"
+insert = "auth.uid() IS NOT NULL AND topic LIKE 'team-%'"

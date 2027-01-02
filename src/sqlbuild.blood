@@ -62,108 +62,136 @@ pub fn star_to_percent(v: str) -> str {
     v.replace("*", "%")
 }
 
-/// A column as a JSON value. Columns declared BOOLEAN become true or false, not 1 or 0.
-pub fn json_col(expr: str, is_bool: bool) -> str {
-    if is_bool {
+/// A column as a JSON value. Columns declared BOOLEAN become true or false, not 1 or 0, and
+/// columns declared JSON become the value they hold.
+pub fn json_col(expr: str, info: TableInfo, name: str) -> str {
+    if has_str(info.bools, name) {
         return "json(CASE WHEN $expr IS NULL THEN 'null' WHEN $expr THEN 'true' ELSE 'false' END)"
+    }
+    if has_str(info.jsons, name) {
+        return "json(CASE WHEN $expr IS NULL THEN 'null' WHEN json_valid($expr) THEN $expr ELSE json_quote($expr) END)"
     }
     expr.clone()
 }
 
-pub fn push_json_object(mut s: str, cols: [str], bools: [str]) {
+/// A value to send, and the name it is sent under.
+pub struct OutCol {
+    pub name: str
+    pub expr: str
+}
+
+/// Columns sent as they are.
+pub fn plain_cols(names: [str]) -> Vec<OutCol> {
+    let out: Vec<OutCol> = []
+    for n in names {
+        out.push(OutCol { name: n.clone(), expr: qi(n) })
+    }
+    out
+}
+
+pub fn push_json_object(mut s: str, cols: [OutCol]) {
     s.push("json_object(")
     for i in 0..cols.len() {
         if i > 0 {
             s.push(", ")
         }
-        let c: str = cols[i].clone()
-        s.push("'$c', ${json_col(qi(c), has_str(bools, c))}")
+        s.push("${sql_lit(cols[i].name)}, ${cols[i].expr}")
     }
     s.push(")")
 }
 
-/// Adds the filters and, when it is not empty, the row level security guard.
-pub fn push_where(mut s: str, mut params: Vec<sql.Val>, filters: [Filter], guard: str) {
-    let first: bool = true
+/// Adds the filters, the `or` and `and` conditions and, when it is not empty, the row level
+/// security guard.
+pub fn push_where(mut s: str, mut params: Vec<sql.Val>, plan: Plan, guard: str) {
+    let word: str = " WHERE "
     if guard.len() > 0 {
         s.push(" WHERE ($guard)")
-        first = false
+        word = " AND "
     }
-    for f in filters {
-        if first {
-            s.push(" WHERE ")
-        } else {
-            s.push(" AND ")
+    for f in plan.filters {
+        s.push(word)
+        word = " AND "
+        push_filter(mut s, mut params, f)
+    }
+    if plan.groups.len() > 0 {
+        s.push(word)
+        for p in plan.groups {
+            s.push(p.text)
+            if p.filter is .Some(f) {
+                push_filter(mut s, mut params, f)
+            }
         }
-        first = false
-        if f.negate {
-            s.push("NOT (")
+    }
+}
+
+pub fn push_filter(mut s: str, mut params: Vec<sql.Val>, f: Filter) {
+    if f.negate {
+        s.push("NOT (")
+    }
+    let c: str = if f.expr.len() == 0 { qi(f.col) } else { f.expr.clone() }
+    match f.op {
+        .Eq => {
+            s.push("$c = ?")
+            params.push(bind_for(f, f.value))
         }
-        let c: str = qi(f.col)
-        match f.op {
-            .Eq => {
-                s.push("$c = ?")
-                params.push(bind_for(f, f.value))
+        .Neq => {
+            s.push("$c <> ?")
+            params.push(bind_for(f, f.value))
+        }
+        .Gt => {
+            s.push("$c > ?")
+            params.push(bind_for(f, f.value))
+        }
+        .Gte => {
+            s.push("$c >= ?")
+            params.push(bind_for(f, f.value))
+        }
+        .Lt => {
+            s.push("$c < ?")
+            params.push(bind_for(f, f.value))
+        }
+        .Lte => {
+            s.push("$c <= ?")
+            params.push(bind_for(f, f.value))
+        }
+        .Like => {
+            s.push("$c GLOB ?")
+            params.push(sql.text(like_to_glob(f.value)))
+        }
+        .Ilike => {
+            s.push("lower($c) LIKE lower(?)")
+            params.push(sql.text(star_to_percent(f.value)))
+        }
+        .Is => {
+            if f.value == "null" {
+                s.push("$c IS NULL")
+            } else if f.value == "true" {
+                s.push("$c = 1")
+            } else if f.value == "false" {
+                s.push("$c = 0")
+            } else {
+                s.push("$c IS ?")
+                params.push(bind_value(f.value))
             }
-            .Neq => {
-                s.push("$c <> ?")
-                params.push(bind_for(f, f.value))
-            }
-            .Gt => {
-                s.push("$c > ?")
-                params.push(bind_for(f, f.value))
-            }
-            .Gte => {
-                s.push("$c >= ?")
-                params.push(bind_for(f, f.value))
-            }
-            .Lt => {
-                s.push("$c < ?")
-                params.push(bind_for(f, f.value))
-            }
-            .Lte => {
-                s.push("$c <= ?")
-                params.push(bind_for(f, f.value))
-            }
-            .Like => {
-                s.push("$c GLOB ?")
-                params.push(sql.text(like_to_glob(f.value)))
-            }
-            .Ilike => {
-                s.push("lower($c) LIKE lower(?)")
-                params.push(sql.text(star_to_percent(f.value)))
-            }
-            .Is => {
-                if f.value == "null" {
-                    s.push("$c IS NULL")
-                } else if f.value == "true" {
-                    s.push("$c = 1")
-                } else if f.value == "false" {
-                    s.push("$c = 0")
-                } else {
-                    s.push("$c IS ?")
-                    params.push(bind_value(f.value))
-                }
-            }
-            .In => {
-                if f.list.len() == 0 {
-                    s.push("0")
-                } else {
-                    s.push("$c IN (")
-                    for i in 0..f.list.len() {
-                        if i > 0 {
-                            s.push(", ")
-                        }
-                        s.push("?")
-                        params.push(bind_for(f, f.list[i]))
+        }
+        .In => {
+            if f.list.len() == 0 {
+                s.push("0")
+            } else {
+                s.push("$c IN (")
+                for i in 0..f.list.len() {
+                    if i > 0 {
+                        s.push(", ")
                     }
-                    s.push(")")
+                    s.push("?")
+                    params.push(bind_for(f, f.list[i]))
                 }
+                s.push(")")
             }
         }
-        if f.negate {
-            s.push(")")
-        }
+    }
+    if f.negate {
+        s.push(")")
     }
 }
 
@@ -175,7 +203,7 @@ pub fn push_order(mut s: str, order: [Sort]) {
             s.push(", ")
         }
         let o: Sort = order[i].clone()
-        s.push(qi(o.col))
+        s.push(if o.expr.len() == 0 { qi(o.col) } else { o.expr.clone() })
         if o.desc {
             s.push(" DESC")
         } else {
@@ -202,12 +230,12 @@ pub fn push_limit(mut s: str, mut params: Vec<sql.Val>, limit: Option<u64>, offs
     }
 }
 
-pub fn build_select(table: str, cols: [str], bools: [str], plan: Plan, guard: str) -> Built {
+pub fn build_select(table: str, cols: [OutCol], links: str, plan: Plan, guard: str) -> Built {
     let s: str = "SELECT "
-    push_json_object(mut s, cols, bools)
-    s.push(" AS j FROM ${qi(table)}")
+    push_json_object(mut s, cols)
+    s.push(" AS j, NULL AS link, $links AS l FROM ${qi(table)}")
     let params: Vec<sql.Val> = []
-    push_where(mut s, mut params, plan.filters, guard)
+    push_where(mut s, mut params, plan, guard)
     push_order(mut s, plan.order)
     push_limit(mut s, mut params, plan.limit, plan.offset)
     Built { text: s, params }
@@ -216,18 +244,18 @@ pub fn build_select(table: str, cols: [str], bools: [str], plan: Plan, guard: st
 pub fn build_count(table: str, plan: Plan, guard: str) -> Built {
     let s: str = "SELECT count(*) FROM ${qi(table)}"
     let params: Vec<sql.Val> = []
-    push_where(mut s, mut params, plan.filters, guard)
+    push_where(mut s, mut params, plan, guard)
     Built { text: s, params }
 }
 
 /// Adds `RETURNING` with each written row as JSON, and its key so [[build_written_check]] can
 /// find the row again.
-pub fn push_returning(mut s: str, ret_cols: [str], bools: [str], keys: [str]) {
+pub fn push_returning(mut s: str, ret: [OutCol], links: str, keys: [str]) {
     s.push(" RETURNING ")
-    push_json_object(mut s, ret_cols, bools)
+    push_json_object(mut s, ret)
     s.push(" AS j, ")
-    push_json_object(mut s, keys, [])
-    s.push(" AS k")
+    push_json_object(mut s, plain_cols(keys))
+    s.push(" AS k, $links AS l")
 }
 
 /// `("a", "b") IN (...)` for rows whose `cols` match an object in a JSON list, which is the one
@@ -245,11 +273,69 @@ pub fn push_matches(mut s: str, cols: [str]) {
 
 /// Counts the rows just written that pass `check` as they were stored. This is a second query
 /// because the database does not take a subquery in `RETURNING`, and a rule may hold one.
+/// The most values to write as a list. Past this, reading the whole table is no slower.
+pub const LIST_MAX: u64 = 500
+
+/// `"col" IN (?, ?)`. The database finds these rows with an index, which it does not do for
+/// `IN (SELECT ...)`.
+pub fn push_in(mut s: str, mut params: Vec<sql.Val>, col: str, vals: [sql.Val]) {
+    s.push("${qi(col)} IN (")
+    for i in 0..vals.len() {
+        s.push(if i == 0 { "?" } else { ", ?" })
+        params.push(vals[i].clone())
+    }
+    s.push(")")
+}
+
+/// The values of `key` in a JSON list of objects. `.None` when one is not plain text, a whole
+/// number or a boolean, or there are too many, and then the slower form must be used alone.
+pub fn key_vals(rows_json: str, key: str) -> Option<Vec<sql.Val>> {
+    let list: std.json.Value = std.json.decode<std.json.Value>(rows_json) ?? .Null
+    let out: Vec<sql.Val> = []
+    if !(list is .List { .. }) {
+        return .None
+    }
+    if list is .List { items } {
+        if items.len() > LIST_MAX {
+            return .None
+        }
+        for i in 0..items.len() {
+            // A missing key or null equals nothing, so it needs no place in the list
+            let v: std.json.Value = member(items[i], key) ?? .Null
+            match v {
+                .Null => (),
+                .Bool { value } => out.push(sql.int(if value { 1 } else { 0 })),
+                .Str { value } => out.push(sql.text(value)),
+                .Number { .. } => {
+                    let n: Option<i64> = try std.num.parse_i64(std.json.encode(v))
+                    let .Some(whole) = n else {
+                        return .None
+                    }
+                    out.push(sql.int(whole))
+                }
+                _ => return .None,
+            }
+        }
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// Adds the fast list for the first key column, when there is one. [[push_matches]] still follows.
+priv fn push_narrow(mut s: str, mut params: Vec<sql.Val>, col: str, rows_json: str) {
+    if key_vals(rows_json, col) is .Some(vals) {
+        push_in(mut s, mut params, col, vals)
+        s.push(" AND ")
+    }
+}
+
 pub fn build_written_check(table: str, keys: [str], keys_json: str, check: str) -> Built {
     let s: str = "SELECT count(*) FROM ${qi(table)} WHERE "
+    let params: Vec<sql.Val> = []
+    push_narrow(mut s, mut params, keys[0], keys_json)
     push_matches(mut s, keys)
     s.push(" AND ($check)")
-    Built { text: s, params: [sql.text(keys_json)] }
+    params.push(sql.text(keys_json))
+    Built { text: s, params }
 }
 
 /// `"a", "b"` for a column list.
@@ -265,7 +351,7 @@ pub fn ident_list(cols: [str]) -> str {
 }
 
 /// `rows_json` is a JSON array of objects. `keys` are the body keys that are table columns.
-pub fn build_insert(table: str, keys: [str], ret_cols: [str], bools: [str], row_keys: [str], rows_json: str, on_conflict: [str], merge: bool, ignore: bool) -> Built {
+pub fn build_insert(table: str, keys: [str], ret: [OutCol], links: str, row_keys: [str], rows_json: str, on_conflict: [str], merge: bool, ignore: bool) -> Built {
     let s: str = "INSERT INTO ${qi(table)} ("
     for i in 0..keys.len() {
         if i > 0 {
@@ -306,11 +392,11 @@ pub fn build_insert(table: str, keys: [str], ret_cols: [str], bools: [str], row_
             }
         }
     }
-    push_returning(mut s, ret_cols, bools, row_keys)
+    push_returning(mut s, ret, links, row_keys)
     Built { text: s, params }
 }
 
-pub fn build_update(table: str, keys: [str], ret_cols: [str], bools: [str], row_keys: [str], body_json: str, plan: Plan, guard: str) -> Built {
+pub fn build_update(table: str, keys: [str], ret: [OutCol], links: str, row_keys: [str], body_json: str, plan: Plan, guard: str) -> Built {
     let s: str = "UPDATE ${qi(table)} SET "
     let params: Vec<sql.Val> = []
     for i in 0..keys.len() {
@@ -321,16 +407,16 @@ pub fn build_update(table: str, keys: [str], ret_cols: [str], bools: [str], row_
         s.push("${qi(k)} = json_extract(?, '$.$k')")
         params.push(sql.text(body_json))
     }
-    push_where(mut s, mut params, plan.filters, guard)
-    push_returning(mut s, ret_cols, bools, row_keys)
+    push_where(mut s, mut params, plan, guard)
+    push_returning(mut s, ret, links, row_keys)
     Built { text: s, params }
 }
 
-pub fn build_delete(table: str, ret_cols: [str], bools: [str], row_keys: [str], plan: Plan, guard: str) -> Built {
+pub fn build_delete(table: str, ret: [OutCol], links: str, row_keys: [str], plan: Plan, guard: str) -> Built {
     let s: str = "DELETE FROM ${qi(table)}"
     let params: Vec<sql.Val> = []
-    push_where(mut s, mut params, plan.filters, guard)
-    push_returning(mut s, ret_cols, bools, row_keys)
+    push_where(mut s, mut params, plan, guard)
+    push_returning(mut s, ret, links, row_keys)
     Built { text: s, params }
 }
 
@@ -369,7 +455,7 @@ pub fn build_update_check(table: str, cols: [str], keys: [str], body_json: str, 
         }
     }
     s.push(" FROM ${qi(table)}")
-    push_where(mut s, mut params, plan.filters, guard)
+    push_where(mut s, mut params, plan, guard)
     s.push(") WHERE NOT ($check)")
     Built { text: s, params }
 }
@@ -377,7 +463,10 @@ pub fn build_update_check(table: str, cols: [str], keys: [str], body_json: str, 
 /// Counts existing rows an upsert would overwrite that the caller may not update.
 pub fn build_conflict_check(table: str, on_conflict: [str], rows_json: str, update_guard: str) -> Built {
     let s: str = "SELECT count(*) FROM ${qi(table)} WHERE "
+    let params: Vec<sql.Val> = []
+    push_narrow(mut s, mut params, on_conflict[0], rows_json)
     push_matches(mut s, on_conflict)
     s.push(" AND NOT ($update_guard)")
-    Built { text: s, params: [sql.text(rows_json)] }
+    params.push(sql.text(rows_json))
+    Built { text: s, params }
 }

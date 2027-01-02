@@ -1,5 +1,5 @@
-// Runs the real supabase-js client against a running Supablood started with
-// examples/schema.sql and examples/policies.toml. Then:
+// Runs the real supabase-js client against a running Supablood. Its schema.sql is
+// examples/schema.sql followed by tests/compat/schema.sql, and the same for policies.toml. Then:
 //   SUPABLOOD_URL=http://localhost:54321 SUPABLOOD_ANON_KEY=... SUPABLOOD_SERVICE_KEY=... npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -228,6 +228,89 @@ test("rest: the other filters, and text that looks like a number or a boolean", 
   assert.equal((await alice.from("todos").select("id").limit(1)).error, null, "the server is still up");
 });
 
+test("rest: or, renamed columns, JSON paths and embedded tables", async () => {
+  const n = Date.now() * 10;
+  const put = async (table, rows) => assert.equal((await admin.from(table).insert(rows)).error, null, table);
+  await put("authors", [{ id: n, name: "Ann" }, { id: n + 1, name: "Ben" }]);
+  await put("posts", [
+    { id: n, title: "first", author_id: n, meta: { lang: "en", stats: { views: 5 }, list: ["a", "b"] } },
+    { id: n + 1, title: "second", author_id: n + 1, meta: { lang: "fr" } },
+    { id: n + 2, title: "third, last", author_id: null },
+  ]);
+  await put("comments", [
+    { id: n, post_id: n, body: "c1", hidden: false },
+    { id: n + 1, post_id: n, body: "c2", hidden: false },
+    { id: n + 2, post_id: n, body: "secret", hidden: true },
+    { id: n + 3, post_id: n + 1, body: "hidden only", hidden: true },
+  ]);
+  await put("tags", [{ id: n, name: "red" }, { id: n + 1, name: "blue" }]);
+  await put("post_tags", [{ post_id: n, tag_id: n }, { post_id: n, tag_id: n + 1 }, { post_id: n + 1, tag_id: n }]);
+  await put("drafts", [{ id: n, post_id: n, body: "draft" }]);
+  const q = (select, o) => anon.from("posts").select(select, o).gte("id", n).lte("id", n + 2).order("id");
+  const ok = (r) => { assert.equal(r.error, null, JSON.stringify(r.error)); return r.data; };
+  const titles = async (query) => ok(await query).map((r) => r.title);
+
+  assert.deepEqual(await titles(q("title").or("title.eq.first,author_id.is.null")), ["first", "third, last"]);
+  assert.deepEqual(await titles(q("title").or(`title.eq."third, last",and(title.eq.second,author_id.eq.${n + 1})`)), ["second", "third, last"]);
+  assert.deepEqual(await titles(q("title").or("not.or(title.eq.first,title.eq.second)").limit(5).or("id.gt.0,id.lt.0")), ["third, last"]);
+
+  assert.deepEqual(ok(await q("name:title, lang:meta->>lang, meta->stats, views:meta->stats->views, text:id::text").limit(1)),
+    [{ name: "first", lang: "en", stats: { views: 5 }, views: 5, text: String(n) }]);
+  assert.deepEqual(ok(await q("meta").limit(1))[0].meta, { lang: "en", stats: { views: 5 }, list: ["a", "b"] });
+  assert.deepEqual(await titles(q("title").eq("meta->>lang", "fr")), ["second"]);
+
+  // To one, to many, many to many, and two levels deep. Hidden comments must never show.
+  const full = ok(await q("title, authors(name), comments(body), tags(name)").order("id", { referencedTable: "comments", ascending: false }).order("name", { referencedTable: "tags" }));
+  assert.deepEqual(full, [
+    { title: "first", authors: { name: "Ann" }, comments: [{ body: "c2" }, { body: "c1" }], tags: [{ name: "blue" }, { name: "red" }] },
+    { title: "second", authors: { name: "Ben" }, comments: [], tags: [{ name: "red" }] },
+    { title: "third, last", authors: null, comments: [], tags: [] },
+  ]);
+  const deep = ok(await anon.from("authors").select("name, posts(title, comments(body))").eq("id", n).single());
+  assert.deepEqual(deep.posts[0].comments.map((c) => c.body).sort(), ["c1", "c2"]);
+  assert.deepEqual(ok(await q("title, writer:author_id(name)").limit(1)), [{ title: "first", writer: { name: "Ann" } }]);
+  assert.deepEqual(ok(await q("comments(count)").limit(2)), [{ comments: [{ count: 2 }] }, { comments: [{ count: 0 }] }]);
+  assert.deepEqual(ok(await q("id, comments(body)").order("id", { referencedTable: "comments" }).limit(1, { referencedTable: "comments" }))[0].comments, [{ body: "c1" }]);
+
+  // !inner keeps only parents that have a visible match, and counts agree.
+  const inner = await q("title, comments!inner(body)", { count: "exact" });
+  assert.deepEqual(ok(inner).map((r) => r.title), ["first"]);
+  assert.equal(inner.count, 1);
+  assert.deepEqual(await titles(q("title, comments!inner(body)").eq("comments.body", "secret")), []);
+  assert.deepEqual(await titles(q("title, tags!inner(name)").eq("tags.name", "blue")), ["first"]);
+  assert.deepEqual(await titles(q("title, authors!inner(name)").eq("authors.name", "Ben")), ["second"]);
+
+  // A table with no rule stays closed inside an embed, and Supablood's own tables do not exist.
+  assert.deepEqual(ok(await q("title, drafts(body)"))[0].drafts, []);
+  assert.deepEqual(await titles(q("title, drafts!inner(body)")), []);
+  assert.equal(ok(await admin.from("posts").select("drafts(body)").eq("id", n).single()).drafts.length, 1);
+  for (const bad of ["_auth_users(*)", "todos(*)", "nope(*)", "comments(nope)", "comments(", "title::evil", "meta->'x"]) {
+    assert.ok((await q(bad)).error, bad);
+  }
+
+  const made = ok(await alice.from("posts").insert({ id: n + 5, title: "new", author_id: n }).select("title, authors(name)").single());
+  assert.deepEqual(made, { title: "new", authors: { name: "Ann" } });
+  const page = await anon.from("posts").select("id", { count: "exact" }).gte("id", n).order("id").range(1, 2);
+  assert.equal(ok(page).length, 2);
+});
+
+test("rest: an upsert cannot take over a row however its key is written", async () => {
+  const mine = (await alice.from("todos").insert({ title: "keep", user_id: aliceId }).select().single()).data;
+  for (const id of [mine.id, `${mine.id}`, `0${mine.id}`, ` ${mine.id}`, `${mine.id}.0`, `+${mine.id}`]) {
+    const r = await bob.from("todos").upsert({ id, title: "taken", user_id: bobId });
+    assert.ok(r.error, `id written as "${id}"`);
+    const many = await bob.from("todos").upsert([{ id: mine.id + 1_000_000, title: "x", user_id: bobId }, { id, title: "taken", user_id: bobId }]);
+    assert.ok(many.error, `id written as "${id}" in a list`);
+  }
+  assert.equal((await alice.from("todos").select("title").eq("id", mine.id).single()).data.title, "keep");
+});
+
+test("rest: a value of the wrong type is the caller's mistake", async () => {
+  const r = await admin.from("posts").insert({ id: "not a number", title: "x" });
+  assert.equal(r.status, 400);
+  assert.equal(r.error.code, "22P02");
+});
+
 test("rest: a failed .single() write changes nothing", async () => {
   const tag = `s${stamp}`;
   const rows = ["one", "two"].map((title) => ({ title, tag, user_id: aliceId }));
@@ -249,6 +332,282 @@ test("rest: upsert on the primary key, and a duplicate gives 409", async () => {
   const dup = await alice.from("todos").insert({ title: "x", slug: `dup${stamp}`, user_id: aliceId });
   assert.equal(dup.status, 409);
   assert.equal(dup.error.code, "23505");
+});
+
+test("auth: updateUser changes the email, password and metadata", async () => {
+  const email = `update${stamp}@example.com`;
+  const c = createClient(url, key, opts);
+  const phone = createClient(url, key, opts);
+  assert.equal((await c.auth.signUp({ email, password, options: { data: { name: "A", keep: { x: 1 }, gone: 1, on: true } } })).error, null);
+  const other = await phone.auth.signInWithPassword({ email, password });
+  assert.equal(other.error, null);
+
+  const meta = await c.auth.updateUser({ data: { name: "B", gone: null, list: [1, "two"] } });
+  assert.equal(meta.error, null);
+  assert.deepEqual(meta.data.user.user_metadata, { keep: { x: 1 }, on: true, name: "B", list: [1, "two"] });
+  assert.equal((await c.auth.updateUser({ password: "short" })).error?.code, "weak_password");
+  assert.equal((await c.auth.updateUser({ password })).error?.code, "same_password");
+  assert.equal((await c.auth.updateUser({ email: aliceEmail })).error?.code, "email_exists");
+  assert.equal((await c.auth.updateUser({ email: `new-${email}`, password: "another-password" })).error, null);
+
+  const login = (e, p) => createClient(url, key, opts).auth.signInWithPassword({ email: e, password: p });
+  assert.ok((await login(email, password)).error);
+  assert.ok((await login(`new-${email}`, password)).error);
+  assert.equal((await login(`new-${email}`, "another-password")).error, null);
+  assert.equal((await c.auth.refreshSession()).error, null, "this session goes on");
+  assert.ok((await phone.auth.refreshSession()).error, "a new password logs out other devices");
+  assert.ok((await anon.auth.updateUser({ data: {} })).error, "only for logged in users");
+});
+
+test("auth: sign out can end one session, the others or all", async () => {
+  const email = `scopes${stamp}@example.com`;
+  const make = () => createClient(url, key, opts);
+  const [a, b, c] = [make(), make(), make()];
+  assert.equal((await a.auth.signUp({ email, password })).error, null);
+  for (const x of [b, c]) assert.equal((await x.auth.signInWithPassword({ email, password })).error, null);
+  const token = async (x) => (await x.auth.getSession()).data.session.refresh_token;
+  const works = async (t) => (await make().auth.refreshSession({ refresh_token: t })).error === null;
+  const aToken = await token(a);
+  assert.equal((await a.auth.signOut({ scope: "local" })).error, null);
+  assert.equal(await works(aToken), false);
+  assert.equal((await b.auth.refreshSession()).error, null, "b is still logged in");
+  assert.equal((await b.auth.signOut({ scope: "others" })).error, null);
+  assert.equal(await works(await token(c)), false);
+  assert.equal((await b.auth.refreshSession()).error, null);
+  const bToken = await token(b);
+  assert.equal((await b.auth.signOut()).error, null);
+  assert.equal(await works(bToken), false);
+});
+
+test("auth: admin calls work with the service key only", async () => {
+  const email = `admin-made${stamp}@example.com`;
+  const made = await admin.auth.admin.createUser({ email, password, email_confirm: true, user_metadata: { team: "x" } });
+  assert.equal(made.error, null);
+  const id = made.data.user.id;
+  assert.deepEqual(made.data.user.user_metadata, { team: "x" });
+  assert.equal((await admin.auth.admin.createUser({ email, password })).error?.code, "email_exists");
+  const c = createClient(url, key, opts);
+  assert.equal((await c.auth.signInWithPassword({ email, password })).error, null);
+  assert.equal((await admin.auth.admin.getUserById(id)).data.user.email, email);
+  const list = await admin.auth.admin.listUsers({ page: 1, perPage: 2 });
+  assert.equal(list.error, null);
+  assert.equal(list.data.users.length, 2);
+  assert.ok(list.data.total > 2);
+  assert.equal(list.data.nextPage, 2);
+  assert.ok(list.data.lastPage >= 2);
+  assert.ok(!JSON.stringify(list.data).includes("hash"), "password hashes stay private");
+  assert.equal((await admin.auth.admin.updateUserById(id, { password: "set-by-admin" })).error, null);
+  assert.equal((await c.auth.signInWithPassword({ email, password: "set-by-admin" })).error, null);
+  for (const nobody of [alice, anon]) {
+    assert.equal((await nobody.auth.admin.listUsers()).error?.status, 403);
+    assert.equal((await nobody.auth.admin.deleteUser(id)).error?.status, 403);
+  }
+  assert.equal((await admin.auth.admin.deleteUser(id)).error, null);
+  assert.ok((await c.auth.signInWithPassword({ email, password: "set-by-admin" })).error);
+  assert.ok((await admin.auth.admin.getUserById(id)).error);
+});
+
+test("storage: signed URLs, move, copy, info, exists and list v2", async () => {
+  const bucket = `signed${stamp}`;
+  assert.equal((await admin.storage.createBucket(bucket)).error, null);
+  const mine = alice.storage.from(bucket);
+  const dir = aliceId;
+  const up = (name, text, o) => mine.upload(`${dir}/${name}`, new Blob([text], { type: "text/plain" }), o);
+  assert.equal((await up("a file é.txt", "hello world")).error, null);
+
+  // Signed downloads work with no key, for that file only, until they expire.
+  const signed = await mine.createSignedUrl(`${dir}/a file é.txt`, 60, { download: "my name.txt" });
+  assert.equal(signed.error, null);
+  const got = await fetch(signed.data.signedUrl);
+  assert.equal(got.status, 200);
+  assert.match(got.headers.get("content-disposition"), /attachment; filename\*=UTF-8''my%20name\.txt/);
+  assert.equal(await got.text(), "hello world");
+  const token = new URL(signed.data.signedUrl).searchParams.get("token");
+  assert.equal((await up("other.txt", "other")).error, null);
+  const wrong = await fetch(`${url}/storage/v1/object/sign/${bucket}/${dir}/other.txt?token=${token}`);
+  assert.equal(wrong.status, 400);
+  const asLogin = await fetch(`${url}/rest/v1/todos`, { headers: { apikey: key, Authorization: `Bearer ${token}` } });
+  assert.equal(asLogin.status, 401, "a file token is not a login");
+  const loginAsFile = await fetch(`${url}/storage/v1/object/sign/${bucket}/${dir}/other.txt?token=${key}`);
+  assert.equal(loginAsFile.status, 400);
+  const brief = await mine.createSignedUrl(`${dir}/other.txt`, 1);
+  await new Promise((r) => setTimeout(r, 2200));
+  assert.equal((await fetch(brief.data.signedUrl)).status, 400, "expired");
+  assert.ok((await bob.storage.from(bucket).createSignedUrl(`${dir}/other.txt`, 60)).error, "only for files you may read");
+  const many = await mine.createSignedUrls([`${dir}/other.txt`, `${dir}/none.txt`], 60);
+  assert.equal(many.error, null);
+  assert.equal(await (await fetch(many.data[0].signedUrl)).text(), "other");
+  assert.ok(many.data[1].error);
+
+  // Signed uploads are checked when the URL is made, and keep the owner.
+  const slot = await mine.createSignedUploadUrl(`${dir}/signed.txt`);
+  assert.equal(slot.error, null);
+  const file = () => new Blob(["by link"], { type: "text/plain" });
+  assert.equal((await anon.storage.from(bucket).uploadToSignedUrl(slot.data.path, slot.data.token, file())).error, null);
+  assert.ok((await anon.storage.from(bucket).uploadToSignedUrl(slot.data.path, slot.data.token, file())).error, "no overwrite");
+  assert.ok((await anon.storage.from(bucket).uploadToSignedUrl(`${dir}/x.txt`, slot.data.token, file())).error);
+  assert.ok((await bob.storage.from(bucket).createSignedUploadUrl(`${dir}/evil.txt`)).error);
+  assert.equal(await (await mine.download(`${dir}/signed.txt`)).data.text(), "by link");
+
+  assert.equal((await mine.move(`${dir}/signed.txt`, `${dir}/sub/moved.txt`)).error, null);
+  assert.equal((await mine.exists(`${dir}/signed.txt`)).data, false);
+  assert.equal((await mine.exists(`${dir}/sub/moved.txt`)).data, true);
+  const copied = await mine.copy(`${dir}/sub/moved.txt`, `${dir}/sub/copy.txt`);
+  assert.equal(copied.error, null);
+  assert.equal(copied.data.path, `${bucket}/${dir}/sub/copy.txt`);
+  assert.ok((await mine.copy(`${dir}/other.txt`, `${dir}/sub/copy.txt`)).error, "no overwrite");
+  assert.ok((await bob.storage.from(bucket).move(`${dir}/other.txt`, `${bobId}/stolen.txt`)).error);
+  assert.ok((await bob.storage.from(bucket).copy(`${dir}/other.txt`, `${bobId}/stolen.txt`)).error);
+  assert.ok((await mine.copy(`${dir}/other.txt`, `${bobId}/planted.txt`)).error);
+
+  const info = await mine.info(`${dir}/other.txt`);
+  assert.equal(info.error, null);
+  assert.equal(info.data.size, 5);
+  assert.equal(info.data.contentType, "text/plain");
+  assert.ok((await bob.storage.from(bucket).info(`${dir}/other.txt`)).error);
+
+  const flat = await mine.listV2({ prefix: `${dir}/`, limit: 2 });
+  assert.equal(flat.error, null);
+  assert.equal(flat.data.objects.length, 2);
+  assert.equal(flat.data.hasNext, true);
+  const rest = await mine.listV2({ prefix: `${dir}/`, limit: 10, cursor: flat.data.nextCursor });
+  assert.equal(rest.data.hasNext, false);
+  assert.equal(new Set([...flat.data.objects, ...rest.data.objects].map((o) => o.name)).size, 4);
+  const tree = await mine.listV2({ prefix: `${dir}/`, with_delimiter: true });
+  assert.deepEqual(tree.data.folders.map((f) => f.name), [`${dir}/sub/`]);
+  assert.equal(tree.data.objects.length, 2);
+  assert.equal((await bob.storage.from(bucket).listV2({ prefix: "" })).data.objects.length, 0);
+
+  const odd = await fetch(`${url}/storage/v1/object/${bucket}`, { method: "DELETE", headers: { apikey: serviceKey }, body: "not json" });
+  assert.equal(odd.status, 400);
+
+  // Parts of a file, cached files, and pages that must not run scripts as this site.
+  const head = { apikey: key, Authorization: `Bearer ${(await alice.auth.getSession()).data.session.access_token}` };
+  const at = `${url}/storage/v1/object/${bucket}/${dir}/other.txt`;
+  const part = await fetch(at, { headers: { ...head, Range: "bytes=1-3" } });
+  assert.equal(part.status, 206);
+  assert.equal(part.headers.get("content-range"), "bytes 1-3/5");
+  assert.equal(await part.text(), "the");
+  assert.equal((await fetch(at, { headers: { ...head, Range: "bytes=99-" } })).status, 416);
+  const etag = (await fetch(at, { headers: head })).headers.get("etag");
+  assert.equal((await fetch(at, { headers: { ...head, "If-None-Match": etag } })).status, 304);
+  assert.equal((await mine.upload(`${dir}/p.html`, new Blob(["<script>1</script>"], { type: "text/html" }))).error, null);
+  const page = await fetch((await mine.createSignedUrl(`${dir}/p.html`, 60)).data.signedUrl);
+  assert.match(page.headers.get("content-security-policy"), /sandbox/);
+});
+
+const soon = async (check, what, ms = 4000) => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (check()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.fail(`waited too long for: ${what}`);
+};
+const joined = (channel) => new Promise((done) => channel.subscribe((status, err) => {
+  if (status !== "CLOSED") done(err ? `${status}: ${err.message}` : status);
+}));
+
+test("realtime: broadcast reaches everyone else in the channel", async () => {
+  const room = `room${stamp}`;
+  const got = { a: [], b: [], other: [] };
+  const listen = (client, name, topic, config = {}) =>
+    client.channel(topic, { config }).on("broadcast", { event: "*" }, (m) => got[name].push([m.event, m.payload]));
+  const a = listen(alice, "a", room, { broadcast: { ack: true } });
+  const b = listen(bob, "b", room, { broadcast: { self: true } });
+  const other = listen(anon, "other", `${room}-other`);
+  assert.deepEqual(await Promise.all([a, b, other].map(joined)), ["SUBSCRIBED", "SUBSCRIBED", "SUBSCRIBED"]);
+
+  assert.equal(await a.send({ type: "broadcast", event: "hi é", payload: { n: 1, s: "ü\n" } }), "ok");
+  await soon(() => got.b.length === 1, "a to b");
+  assert.deepEqual(got.b[0], ["hi é", { n: 1, s: "ü\n" }]);
+  await b.send({ type: "broadcast", event: "back", payload: {} });
+  await soon(() => got.a.length === 1 && got.b.length === 2, "b to a and itself");
+
+  // Raw bytes, a message bigger than one socket buffer, and plain HTTP.
+  await a.send({ type: "broadcast", event: "bytes", payload: new Uint8Array([0, 255, 7]).buffer });
+  await soon(() => got.b.length === 3, "bytes");
+  assert.deepEqual([...new Uint8Array(got.b[2][1])], [0, 255, 7]);
+  const big = "x".repeat(700_000);
+  await a.send({ type: "broadcast", event: "big", payload: { big } });
+  await soon(() => got.b.length === 4, "big");
+  assert.equal(got.b[3][1].big.length, big.length);
+  const sender = anon.channel(room);
+  assert.deepEqual(await sender.httpSend("http", { x: 1 }), { success: true });
+  await soon(() => got.a.length === 2 && got.b.length === 5, "http");
+  assert.deepEqual(got.a[1], ["http", { x: 1 }]);
+  assert.equal(got.other.length, 0, "other channels hear nothing");
+  await Promise.all([alice.removeChannel(a), bob.removeChannel(b), anon.removeChannel(other), anon.removeChannel(sender)]);
+});
+
+test("realtime: presence shows who is online", async () => {
+  const room = `online${stamp}`;
+  const make = (client, key) => client.channel(room, { config: { presence: { key } } });
+  const log = [];
+  const a = make(alice, "alice")
+    .on("presence", { event: "sync" }, () => {})
+    .on("presence", { event: "join" }, ({ key: k }) => log.push(`+${k}`))
+    .on("presence", { event: "leave" }, ({ key: k }) => log.push(`-${k}`));
+  assert.equal(await joined(a), "SUBSCRIBED");
+  assert.equal(await a.track({ mood: "fine" }), "ok");
+  await soon(() => a.presenceState().alice, "alice sees herself");
+  const b = make(bob, "bob").on("presence", { event: "sync" }, () => {});
+  assert.equal(await joined(b), "SUBSCRIBED");
+  await soon(() => b.presenceState().alice, "bob sees who was there first");
+  assert.equal(b.presenceState().alice[0].mood, "fine");
+  await b.track({ mood: "new" });
+  await soon(() => a.presenceState().bob, "alice sees bob");
+  await b.track({ mood: "changed" });
+  await soon(() => a.presenceState().bob?.[0].mood === "changed", "bob changes");
+  assert.equal(a.presenceState().bob.length, 1);
+  await b.untrack();
+  await soon(() => !a.presenceState().bob, "bob stops");
+  await b.track({ mood: "again" });
+  await soon(() => a.presenceState().bob, "bob is back");
+  await bob.realtime.disconnect();
+  await soon(() => !a.presenceState().bob, "bob's socket closes");
+  assert.equal(log[0], "+alice");
+  assert.equal(log.at(-1), "-bob");
+  await alice.removeChannel(a);
+  await bob.removeAllChannels();
+});
+
+test("realtime: private channels follow the realtime_messages rules", async () => {
+  const room = `team-${stamp}`;
+  const conf = { config: { private: true, broadcast: { ack: true } } };
+  for (const c of [alice, bob]) await c.realtime.setAuth();
+  const nobody = anon.channel(room, conf);
+  assert.match(await joined(nobody), /CHANNEL_ERROR.*Unauthorized/);
+  await anon.removeChannel(nobody);
+  const got = [];
+  const a = alice.channel(room, conf).on("broadcast", { event: "*" }, (m) => got.push(m.event));
+  const b = bob.channel(room, conf);
+  const open = anon.channel(room);
+  assert.deepEqual(await Promise.all([a, b, open].map(joined)), ["SUBSCRIBED", "SUBSCRIBED", "SUBSCRIBED"]);
+  await open.send({ type: "broadcast", event: "from-public", payload: {} });
+  await anon.channel(room, conf).httpSend("from-anon", {}).catch(() => {});
+  assert.equal(await b.send({ type: "broadcast", event: "from-bob", payload: {} }), "ok");
+  await soon(() => got.length > 0, "bob's message");
+  await new Promise((r) => setTimeout(r, 150));
+  assert.deepEqual(got, ["from-bob"], "the public channel with this name is another channel");
+  const closed = alice.channel(`read-only-${stamp}`, conf);
+  assert.equal(await joined(closed), "SUBSCRIBED");
+  assert.equal(await closed.send({ type: "broadcast", event: "x", payload: {} }), "error");
+  await Promise.all([alice.removeAllChannels(), bob.removeAllChannels(), anon.removeAllChannels()]);
+});
+
+test("dashboard: the page is open, its data needs the service key", async () => {
+  const page = await fetch(`${url}/dashboard`);
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+  assert.ok(!(await page.text()).includes("eyJ"), "no keys in the page");
+  for (const f of ["app.js", "style.css"]) assert.equal((await fetch(`${url}/dashboard/${f}`)).status, 200);
+  const tables = (k) => fetch(`${url}/dashboard/tables`, { headers: k ? { apikey: k } : {} });
+  assert.equal((await tables()).status, 401);
+  assert.equal((await tables(key)).status, 403);
+  const list = await (await tables(serviceKey)).json();
+  assert.ok(list.some((t) => t.name === "todos" && t.columns.some((c) => c.name === "id" && c.key)));
+  assert.ok(list.every((t) => !t.name.startsWith("_")));
 });
 
 // Each visitor below has its own made up address, as a reverse proxy would report it.
