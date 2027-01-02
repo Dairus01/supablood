@@ -2,24 +2,37 @@
 
 # 🩸 Supablood
 
-**The Supabase APIs in one small file. No Docker. No Postgres.**
+**The Supabase APIs in one 6 MB file. No Docker. No Postgres.**
 
 Keep `supabase-js`. Change 1 line. Written in [Blood](https://blood-lang.org).
+
+[![ci](https://github.com/Dairus01/supablood/actions/workflows/ci.yml/badge.svg)](https://github.com/Dairus01/supablood/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/Dairus01/supablood?color=e11d48)](https://github.com/Dairus01/supablood/releases/latest)
+[![license](https://img.shields.io/badge/license-MIT-e11d48)](LICENSE)
+
+<img src="docs/assets/demo.gif" alt="A todo app made with supabase-js running on Supablood, open in two tabs that update each other live" width="860">
 
 </div>
 
 > [!WARNING]
-> **Early work in progress.** REST, email login, row level security, realtime, file storage and a dashboard work today and are tested with the real `supabase-js` on every push. Blood itself is pre alpha and its crypto is not audited. Do not use this for real user data.
+> **Early work in progress.** Everything below is tested with the real `supabase-js` on every push, but Blood itself is pre alpha and its crypto is not audited. Keep backups, put HTTPS in front, and do not use it for real user data yet.
 
-## The idea
+## Why
 
-Self hosting Supabase means a Docker Compose file with many containers and gigabytes of memory.
-Supablood answers the same HTTP APIs from one program and one SQLite file (using `bsqlite`, the SQLite written in Blood), so an app built with `supabase-js` can point at it by changing the URL.
+Self hosting Supabase means a Docker Compose file with a dozen containers and gigabytes of memory. Supablood answers the same HTTP APIs from one program and one SQLite file, so an app built with `supabase-js` works after you change one line.
 
-```diff
--const supabase = createClient("https://xyz.supabase.co", "<your Supabase anon key>")
-+const supabase = createClient("http://localhost:54321", "<anon key Supablood prints>")
-```
+| | Supabase self hosted | Supablood |
+| --- | --- | --- |
+| Download | 6.1 GB of Docker images | **5.9 MB**, one file |
+| Containers or processes | 10 containers | **1 process** |
+| Start until ready | 17 s | **20 ms** |
+| Memory when idle | 844 MB | **9 MB** |
+| One row by id | 2,455 requests/s | 9,040 requests/s |
+| 50 rows | 2,160 requests/s | 5,880 requests/s |
+
+<sub>Both measured one after the other on the same GitHub Actions machine (4 cores, AMD EPYC 7763, 15 GB) on 2 January 2027: Supabase's official Docker Compose setup with its defaults against the Supablood 0.2.0 release, the anon key and an access rule on a table of 100,000 rows, wrk at 16 connections. Supabase's start time is with its images already downloaded, and its database pooler was left out because it cannot start on GitHub's runners. Anyone can rerun it: [bench/compare.sh](bench/compare.sh).</sub>
+
+Supablood is not Postgres: there are no SQL functions, no email or OAuth logins, no edge functions and no image resizing. The full list of what works is in [docs/compat.md](docs/compat.md), and how the numbers were measured is in [bench/README.md](bench/README.md).
 
 ## Quickstart
 
@@ -28,7 +41,38 @@ curl -fsSL https://raw.githubusercontent.com/Dairus01/supablood/main/install.sh 
 ./supablood
 ```
 
-On first start it creates `supablood.db`, runs `schema.sql` if one is in the folder, then prints the URL, an `anon` key and a `service_role` key. Open `http://localhost:54321/dashboard` to see your tables, users and files. Create your tables in `schema.sql` (see [examples/schema.sql](examples/schema.sql)) and your access rules in `policies.toml` (see below).
+That is the whole install, on Linux (x86_64 or arm64) and Apple silicon Macs. On Windows, use WSL2. On first start Supablood creates `supablood.db`, runs `schema.sql` if one is in the folder, and prints the URL, an `anon` key and a `service_role` key. Open `http://localhost:54321/dashboard` to see your tables, users and files.
+
+If Supablood saves you a Docker setup, a ⭐ helps other people find it.
+
+## Switch by changing 1 line
+
+```diff
+-const supabase = createClient("https://xyz.supabase.co", "<your Supabase anon key>")
++const supabase = createClient("http://localhost:54321", "<anon key Supablood prints>")
+```
+
+Create your tables in `schema.sql` (see [examples/schema.sql](examples/schema.sql)) and your access rules in `policies.toml` (see below).
+
+## Try the demo
+
+The todo app in the GIF is [examples/todo-app/index.html](examples/todo-app/index.html), a plain page that uses `supabase-js` from a CDN.
+
+```sh
+cp examples/schema.sql examples/policies.toml .
+./supablood
+```
+
+Then open `examples/todo-app/index.html` in two browser tabs, paste the `anon` key, sign up in one tab, log in with the same account in the other, and add todos.
+
+## What works
+
+- **Database:** PostgREST style filters, `or`, ordering, ranges, counts, upsert, related tables through foreign keys
+- **Auth:** email and password sign up and login, refresh tokens, update user, log out, `auth.admin` user calls, login limits
+- **Row level security:** rules in `policies.toml` with `auth.uid()` and `auth.role()`
+- **Realtime:** `postgres_changes`, broadcast and presence over WebSocket, on the same port
+- **Storage:** buckets, uploads, downloads, public files, signed URLs, move and copy
+- **Dashboard:** browse and edit tables, users and files at `/dashboard`
 
 ## Row level security
 
@@ -140,7 +184,7 @@ The Linux x86-64 binary built by CI is about 6 MB, and that is the whole server:
 
 ## Benchmarks
 
-On a 2017 laptop: 78 ms from start to first answer, 8.6 MB of memory when idle, about 4,200 single row reads and 890 inserts per second with access rules on. Details, and the script to measure your own machine, are in [bench/README.md](bench/README.md). There is no comparison with Supabase self hosted yet.
+The comparison with Supabase is at the top. On a 2017 laptop on its own, Supablood starts in 78 ms, uses 8.6 MB of memory when idle, and does about 4,200 single row reads and 890 inserts per second with access rules on. Details, and the scripts to measure your own machine, are in [bench/README.md](bench/README.md).
 
 ## Good to know
 

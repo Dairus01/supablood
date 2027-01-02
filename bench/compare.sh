@@ -99,6 +99,6 @@ cat > "$OUT" <<MD
 | One row by id, requests per second | ${SB_ONE} | ${BL_ONE} |
 | 50 rows, requests per second | ${SB_FIFTY} | ${BL_FIFTY} |
 
-Measured on ${CPU}, ${CORES} cores, ${RAM} GB of memory, $(date -u +'%d %B %Y'). Supabase is the official Docker Compose setup from supabase/supabase at commit ${SB_COMMIT}, with its default settings. Supablood is ${BL_VERSION}. Both used the anon key and an access rule on a table of 100,000 rows, with wrk at 16 connections for 10 seconds, requests going through Kong for Supabase. Memory is measured 60 seconds after start, before the speed test. Supabase's database pooler (supavisor) was left out because it cannot raise its open file limit on GitHub's runners, so Supabase's real totals are a little higher.
+Measured on ${CPU}, ${CORES} cores, ${RAM} GB of memory, $(date -u +'%d %B %Y'). Supabase is the official Docker Compose setup from supabase/supabase at commit ${SB_COMMIT}, with its default settings. Supablood is ${BL_VERSION}. Both used the anon key and an access rule on a table of 100,000 rows, with wrk at 16 connections for 10 seconds, requests going through Supabase's own API gateway. Memory is measured 60 seconds after start, before the speed test. Supabase's database pooler (supavisor) was left out because it cannot raise its open file limit on GitHub's runners, so Supabase's real totals are a little higher.
 MD
 cat "$OUT"
