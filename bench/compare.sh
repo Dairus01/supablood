@@ -23,22 +23,14 @@ SB_ANON=$(sed -n 's/^ANON_KEY=//p' .env)
 SB_COMMIT=$(git rev-parse --short HEAD)
 docker compose pull -q
 SB_SIZE=$(docker compose config --images | sort -u | xargs docker image inspect --format '{{.Size}}' | awk '{s+=$1} END {print s}' | mb)
+# "Started" means every container reports healthy, which is what docker compose --wait checks
 t=$(date +%s%N)
-docker compose up -d >/dev/null 2>&1
-ready=0
-for i in $(seq 1 3000); do
-  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8000/rest/v1/" -H "apikey: $SB_ANON" -H "Authorization: Bearer $SB_ANON" || true)
-  if [ "$code" = 200 ]; then ready=1; break; fi
-  [ $((i % 75)) = 0 ] && echo "  still starting, last answer $code"
-  sleep 0.2
-done
-SB_START=$(ms "$t")
-if [ "$ready" != 1 ]; then
+if ! docker compose up -d --wait --wait-timeout 600 >/dev/null 2>&1; then
   docker compose ps
-  docker compose logs --tail 30 rest api-gw db
-  echo "Supabase did not answer on /rest/v1/ within 10 minutes" >&2
+  echo "Supabase did not become healthy within 10 minutes" >&2
   exit 1
 fi
+SB_START=$(ms "$t")
 sleep 60
 SB_CONTAINERS=$(docker compose ps -q | wc -l)
 SB_MEM=$(docker stats --no-stream --format '{{.MemUsage}}' | awk '{v=$1; n=v+0; if (v ~ /GiB/) n*=1024; else if (v ~ /KiB/) n/=1024; s+=n} END {printf "%.0f", s}')
@@ -51,6 +43,7 @@ GRANT SELECT ON public.posts TO anon;
 NOTIFY pgrst, 'reload schema';
 SQL
 sleep 5
+echo "  sample answer: $(curl -s -w ' (%{http_code})' "http://127.0.0.1:8000/rest/v1/posts?select=id,title&id=eq.50000" -H "apikey: $SB_ANON" -H "Authorization: Bearer $SB_ANON" | head -c 200)"
 SB_ONE=$(speed one "http://127.0.0.1:8000/rest/v1/posts?select=id,title&id=eq.50000" "$SB_ANON")
 SB_FIFTY=$(speed fifty "http://127.0.0.1:8000/rest/v1/posts?select=*&order=id&limit=50" "$SB_ANON")
 docker compose down -v >/dev/null 2>&1
@@ -86,7 +79,7 @@ cat > "$OUT" <<MD
 | --- | --- | --- |
 | Download | ${SB_SIZE} MB of Docker images | ${BL_SIZE} MB, one file |
 | Containers or processes | ${SB_CONTAINERS} containers | 1 process |
-| Start to first answer | ${SB_START} ms, images already downloaded | ${BL_START} ms, new database |
+| Start until ready | ${SB_START} ms until every container is healthy, images already downloaded | ${BL_START} ms until the first answer, new database |
 | Memory when idle | ${SB_MEM} MB | ${BL_MEM} MB |
 | One row by id, requests per second | ${SB_ONE} | ${BL_ONE} |
 | 50 rows, requests per second | ${SB_FIFTY} | ${BL_FIFTY} |
