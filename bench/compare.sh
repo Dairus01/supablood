@@ -19,6 +19,8 @@ cd "$WORK"
 git clone -q --depth 1 https://github.com/supabase/supabase sb
 cd sb/docker
 cp .env.example .env
+# Fresh secrets, the way Supabase's own setup.sh makes them
+sh utils/generate-keys.sh --update-env >/dev/null
 SB_ANON=$(sed -n 's/^ANON_KEY=//p' .env)
 SB_COMMIT=$(git rev-parse --short HEAD)
 docker compose pull -q
@@ -27,6 +29,7 @@ SB_SIZE=$(docker compose config --images | sort -u | xargs docker image inspect 
 t=$(date +%s%N)
 if ! docker compose up -d --wait --wait-timeout 600 >/dev/null 2>&1; then
   docker compose ps
+  docker compose logs --tail 40 supavisor
   echo "Supabase did not become healthy within 10 minutes" >&2
   exit 1
 fi
