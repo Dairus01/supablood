@@ -25,8 +25,20 @@ docker compose pull -q
 SB_SIZE=$(docker compose config --images | sort -u | xargs docker image inspect --format '{{.Size}}' | awk '{s+=$1} END {print s}' | mb)
 t=$(date +%s%N)
 docker compose up -d >/dev/null 2>&1
-until curl -fs "http://127.0.0.1:8000/rest/v1/" -H "apikey: $SB_ANON" >/dev/null 2>&1; do sleep 0.2; done
+ready=0
+for i in $(seq 1 3000); do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8000/rest/v1/" -H "apikey: $SB_ANON" -H "Authorization: Bearer $SB_ANON" || true)
+  if [ "$code" = 200 ]; then ready=1; break; fi
+  [ $((i % 75)) = 0 ] && echo "  still starting, last answer $code"
+  sleep 0.2
+done
 SB_START=$(ms "$t")
+if [ "$ready" != 1 ]; then
+  docker compose ps
+  docker compose logs --tail 30 rest api-gw db
+  echo "Supabase did not answer on /rest/v1/ within 10 minutes" >&2
+  exit 1
+fi
 sleep 60
 SB_CONTAINERS=$(docker compose ps -q | wc -l)
 SB_MEM=$(docker stats --no-stream --format '{{.MemUsage}}' | awk '{v=$1; n=v+0; if (v ~ /GiB/) n*=1024; else if (v ~ /KiB/) n/=1024; s+=n} END {printf "%.0f", s}')
